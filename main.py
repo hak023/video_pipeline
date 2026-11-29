@@ -6,6 +6,7 @@ import json
 import math
 import random
 import re
+import os
 import shutil
 import sys
 import threading
@@ -64,7 +65,8 @@ MAX_CANDIDATES_TRIED = 3              # 한 영상에서 후보 URL을 최대 �
 
 
 MIN_FREE_BYTES = 3 * 1024 ** 3        # 다운로드 시작 전 최소 여유 공간. 가혹한 환경에서 광고/대용량 스트림으로 디스크가 차는 것 방지
-
+LOCK_PATH = ROOT / "main.lock"        # 단일 실행 보장용 락 파일
+_lock_fh = None                       # 프로세스가 끝날 때까지 락 핸들 유지 (GC로 닫히면 락이 풀림)
 
 def _env_info() -> dict[str, str]:
     """원격 진단용 환경 버전 (summary.json meta). 실패해도 실행에는 영향 없음."""
@@ -1992,6 +1994,53 @@ def _dispatch(args: argparse.Namespace, opts: Options, headless: bool) -> list[d
         opts=opts,
     )
 
+def _try_lock(fh) -> bool:
+    """락 획득 시도 (논블로킹). 이미 다른 프로세스가 잡고 있으면 False."""
+    try:
+        fh.seek(0)
+        if sys.platform == "win32":
+            import msvcrt
+            msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return True
+    except OSError:
+        return False
+
+
+def wait_for_other_instance(poll: float = 2.0, report_every: float = 60.0) -> None:
+    """다른 main.py 가 실행 중이면 끝날 때까지 대기한 뒤 락을 잡는다.
+
+    락은 프로세스 종료 시(정상/예외/강제 종료 모두) OS 가 자동으로 해제한다.
+    대기 중 Ctrl+C 를 누르면 실행하지 않고 종료한다.
+    """
+    global _lock_fh
+    fh = open(LOCK_PATH, "a+b")
+    if fh.seek(0, os.SEEK_END) == 0:      # Windows msvcrt.locking 은 1바이트 이상 있는 파일이 안전
+        fh.write(b"\0")
+        fh.flush()
+
+    started = last_report = time.monotonic()
+    waiting = False
+    try:
+        while not _try_lock(fh):
+            now = time.monotonic()
+            if not waiting:
+                log("[대기] 다른 main.py 가 실행 중입니다. 종료될 때까지 기다립니다... (Ctrl+C 로 취소)")
+                waiting = True
+            elif now - last_report >= report_every:
+                log(f"[대기] 아직 다른 main.py 가 실행 중입니다. ({int(now - started)}초 경과)")
+                last_report = now
+            time.sleep(poll)
+    except KeyboardInterrupt:
+        fh.close()
+        log("\n[중단] 대기 중 사용자 요청으로 종료합니다.")
+        sys.exit(130)
+
+    if waiting:
+        log(f"[대기 종료] 이전 실행이 끝났습니다. ({int(time.monotonic() - started)}초 대기) 실행을 시작합니다.")
+    _lock_fh = fh
 
 def main() -> None:
     disable_quickedit()  # Windows 콘솔 클릭 시 멈춤 방지
@@ -2007,6 +2056,8 @@ def main() -> None:
     except (OSError, ValueError, yaml.YAMLError) as exc:
         parser.error(f"설정 파일 오류: {exc}")
     headless = not args.headful
+
+    wait_for_other_instance()          # ← 추가: 이미 실행 중이면 여기서 대기
 
     # 진단 세션은 기본 활성화: 성공/실패/예외/중단 어떤 경로로 끝나도 summary.json 이 남는다.
     diag = init_diagnostics(LOG_DIR, retain=args.log_retain, meta={
