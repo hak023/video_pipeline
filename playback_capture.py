@@ -40,6 +40,11 @@ DIRECT_RESUME_ATTEMPTS = 3
 # 직접 다운로드가 아직 접속 중일 때 CDP 스트림을 미루는 한도.
 # Chrome 은 응답이 커지면 스트림 시작 전 버퍼를 버리므로(실측 15MB 까지 유지, 30MB 에서 폐기) 그 전에 시작한다.
 DEFER_PENDING_MAX_BYTES = 8 * 1024 * 1024
+# 누락 구간을 직접 요청할 때 한 번에 받는 크기.
+GAP_FILL_CHUNK_BYTES = 10 * 1024 * 1024
+# 같은 주소가 이 횟수만큼 실패하면 그 주소로는 더 요청하지 않는다. 아래 상태 코드는 한 번이면 충분하다.
+GAP_FILL_URL_ATTEMPTS = 2
+GAP_FILL_REJECTED_STATUS = (401, 403, 404, 410)
 # 네트워크 이벤트의 URL에는 fragment가 없다. 서비스워커가 fragment로 영상을 구분하면 그대로 돌려줘야 한다.
 _MEDIA_FRAGMENT_JS = """(url) => {
     for (const el of document.querySelectorAll('video, audio, source')) {
@@ -248,6 +253,11 @@ def find_gaps(spans: list[tuple[int, int]], total: int | None) -> list[tuple[int
     return gaps
 
 
+def missing_within(gaps: list[tuple[int, int]], start: int, end: int) -> int:
+    """[start, end) 안에서 아직 비어 있는 바이트 수."""
+    return sum(max(0, min(gap_end, end) - max(gap_start, start)) for gap_start, gap_end in gaps)
+
+
 def media_group_key(url: str, total: int | None = None, content_type: str = "") -> str:
     """토큰/타임스탬프가 변경되어도 동일 영상의 패킷이면 같은 그룹으로 식별한다."""
     path = urlsplit(url).path
@@ -388,8 +398,14 @@ class PlaybackCapture:
         self._browser_fallback_failed = False
         self._untracked_media: list[str] = []
         self._player_reloaded = False
+        # 브라우저가 취소한 요청의 남은 범위. 재생 중 취소는 정상 동작이라 진단에만 쓴다.
         self._aborted_gaps: list[tuple[str, int, int]] = []
         self._captured_headers: dict[str, dict[str, str]] = {}
+        # 누락 구간 직접 요청이 실패한 횟수. 거절된 주소로 같은 요청을 되풀이하지 않는다.
+        self._gap_fill_failures: dict[str, int] = {}
+        self._direct_fetch_status = 0
+        # 영상별로 이미 조각으로 저장한 구간. 같은 바이트를 다시 받아도 파일을 또 만들지 않는다.
+        self._stored_spans: dict[str, list[tuple[int, int]]] = {}
         self.expected_total = 0
         self.capture_errors: list[str] = []
         self._pending_frames: list[Any] = []
@@ -643,6 +659,7 @@ class PlaybackCapture:
             except Exception:
                 pass
         self.files.clear()
+        self._stored_spans.clear()
         try:
             (self.out_dir / "playback_capture.json").unlink(missing_ok=True)
         except Exception:
@@ -722,9 +739,8 @@ class PlaybackCapture:
             if group["status"] != 200:
                 group["status"] = status
                 group["item"] = item
-        # 동일 stem(파일명)을 가진 그룹들을 병합한다 (토큰 변경/total 불일치 보정).
-        # 단, 광고 등 크기가 현저히 다른 파일(예: 1MB vs 500MB)은 오병합되지 않도록
-        # total이 없거나, 유사한(>=90%) 크기일 때만 합친다.
+        # 파일명이 같은 그룹을 합친다. 전체 크기를 모르는 그룹과, 200 응답처럼 키에 크기가 빠진 그룹이 대상이다.
+        # 크기가 다르면 다른 파일이다. 비슷하다고 합치면 서로 다른 영상의 바이트가 한 파일로 조립된다.
         merged_groups: list[dict[str, Any]] = []
         for grp in groups.values():
             stem = media_stem(grp["url"])
@@ -735,7 +751,7 @@ class PlaybackCapture:
                 if c_stem != stem:
                     continue
                 c_t = candidate.get("total") or 0
-                if t == 0 or c_t == 0 or (min(t, c_t) / max(t, c_t) >= 0.9):
+                if t == 0 or c_t == 0 or t == c_t:
                     matched = candidate
                     break
             if matched is None:
@@ -766,7 +782,9 @@ class PlaybackCapture:
         }
         if not groups:
             return {"complete": False, "covered": 0, "total": 0, "gap_ratio": None,
-                    "file_count": 0, "url": "", "group_key": "", "gaps": [], "urls": [], "aborted_gaps": list(self._aborted_gaps), **extra}
+                    "file_count": 0, "url": "", "group_key": "", "gaps": [], "urls": [],
+                    "live_covered": 0, "live_gaps": [], "live_complete": False,
+                    "aborted_gaps": list(self._aborted_gaps), **extra}
         def rank(group: dict[str, Any]) -> tuple[int, int]:
             return int(group["total"] or 0), int(group["size"] or 0)
         target_key, group = max(groups.items(), key=lambda pair: rank(pair[1]))
@@ -786,6 +804,14 @@ class PlaybackCapture:
         complete = bool(total and (gap_ratio is None or tolerable) and (covered + total_gap >= total) and (
             not group.get("pending") or (file_covered + total_gap >= total)
         ))
+        # 조각은 요청이 끝나야 저장된다. 수신 중인 요청이 받은 만큼을 더한 값이 지금 실제로 받은 범위다.
+        live_spans = list(group["spans"])
+        main_stem = media_stem(group["url"])
+        for l_url, l_start, l_end, l_total in self._inflight_pieces():
+            if l_url in group["urls"] or (total and l_total == total and media_stem(l_url) == main_stem):
+                live_spans.append((l_start, l_end))
+        live_covered, _ = range_coverage(live_spans, total or None)
+        live_gaps = find_gaps(live_spans, total or None)
         return {
             "complete": complete,
             "covered": covered,
@@ -796,61 +822,167 @@ class PlaybackCapture:
             "urls": list(group.get("urls", [])),
             "group_key": target_key,
             "gaps": gaps,
+            "live_covered": live_covered,
+            "live_gaps": live_gaps,
+            # 허용 오차를 두지 않는다. 수신 중인 요청을 중간에 끊어 저장할지 정하는 값이라 남은 바이트가 없어야 한다.
+            "live_complete": bool(total and not live_gaps),
             "aborted_gaps": list(self._aborted_gaps),
             **extra,
         }
 
-    def fill_gaps(self, max_bytes: int = 50 * 1024 * 1024) -> int:
-        """가장 유력한 본편 그룹에 누락된 구간이 있으면 직접 Range 요청으로 채운다."""
+    def fill_gaps(self, max_bytes: int = 50 * 1024 * 1024, *, include_tail: bool = True,
+                  final: bool = False) -> int:
+        """가장 유력한 본편 그룹에 누락된 구간이 있으면 직접 Range 요청으로 채운다.
+
+        include_tail=False 이면 마지막 갭은 건드리지 않는다. 재생 중에는 브라우저가 아직 받지 않은 뒷부분이다.
+        final=True 이면 이번 한 번으로 전부 채울 수 있을 때만 요청한다. 캡처가 끝난 뒤에는 다음 기회가 없다.
+        요청이 실패하면 그 자리에서 멈추고, 거절된 주소로는 다시 요청하지 않는다.
+        """
+        if self.direct_state() in ("pending", "streaming"):
+            return 0
         progress = self.media_progress()
         total = int(progress.get("total") or 0)
         url = str(progress.get("url") or "")
         if not total or not url or progress.get("complete"):
             return 0
-        gaps = progress.get("gaps") or []
+        gaps = [(start, end) for start, end in progress.get("gaps") or [] if end > start]
+        if not include_tail:
+            gaps = gaps[:-1]
         if not gaps:
             return 0
+        if final and sum(end - start for start, end in gaps) > max_bytes:
+            return 0
 
-        candidate_urls = [url]
-        for u in progress.get("urls") or []:
-            if u not in candidate_urls:
+        # 가장 최근 주소부터 쓴다. 토큰이 바뀐 옛 주소를 전부 돌면 실패 한 번에 요청이 주소 수만큼 늘어난다.
+        candidate_urls: list[str] = []
+        for u in [url, *(progress.get("urls") or [])]:
+            if u not in candidate_urls and self._gap_fill_failures.get(u, 0) < GAP_FILL_URL_ATTEMPTS:
                 candidate_urls.append(u)
+        candidate_urls = candidate_urls[:2]
+        if not candidate_urls:
+            return 0
 
-        CHUNK_LIMIT = 10 * 1024 * 1024
         filled = 0
         total_filled = 0
-
         for start, end in gaps:
-            if total_filled >= max_bytes:
-                break
-            gap_len = end - start
-            if gap_len <= 0:
-                continue
-
             sub_start = start
-            while sub_start < end and total_filled < max_bytes:
-                sub_end = min(sub_start + CHUNK_LIMIT, end)
+            while sub_start < end:
+                if total_filled >= max_bytes:
+                    return filled
+                sub_end = min(sub_start + GAP_FILL_CHUNK_BYTES, end)
                 sub_len = sub_end - sub_start
                 content_range = f"bytes {sub_start}-{sub_end - 1}/{total}"
 
                 body = b""
                 success_url = ""
-                for try_url in candidate_urls:
+                for try_url in list(candidate_urls):
                     body = self._fetch_media_direct(try_url, content_range)
                     if body and len(body) == sub_len:
                         success_url = try_url
                         break
+                    rejected = self._direct_fetch_status in GAP_FILL_REJECTED_STATUS
+                    failures = GAP_FILL_URL_ATTEMPTS if rejected else self._gap_fill_failures.get(try_url, 0) + 1
+                    self._gap_fill_failures[try_url] = failures
+                    if failures >= GAP_FILL_URL_ATTEMPTS:
+                        candidate_urls.remove(try_url)
 
-                if body and len(body) == sub_len:
-                    self._store(success_url, 206, "video/mp4", content_range, f"bytes={sub_start}-{sub_end - 1}", body, "media")
-                    filled += 1
-                    total_filled += len(body)
-                    log(f"  [재생 패킷 복원] 누락 구간({sub_start}-{sub_end - 1}, {sub_len} bytes) 직접 수신 완료")
-                    sub_start = sub_end
-                else:
-                    break
+                if not success_url:
+                    self._trace("gap_fill_stopped", start=sub_start, end=sub_end, filled=filled,
+                                status=self._direct_fetch_status, urls_left=len(candidate_urls))
+                    if not candidate_urls:
+                        log("  [재생 패킷 복원] 직접 요청이 거절되어 누락 구간 직접 수신을 그만둡니다.")
+                    return filled
+                self._store(success_url, 206, "video/mp4", content_range, f"bytes={sub_start}-{sub_end - 1}", body, "media")
+                filled += 1
+                total_filled += len(body)
+                log(f"  [재생 패킷 복원] 누락 구간({sub_start}-{sub_end - 1}, {sub_len} bytes) 직접 수신 완료")
+                sub_start = sub_end
 
         return filled
+
+    @staticmethod
+    def _stream_piece(slot: dict[str, Any], size: int) -> tuple[int, int, int | None] | None:
+        """수신 중인 요청이 지금까지 받은 size 바이트가 파일의 어느 구간인지. 위치를 모르면 None."""
+        status = int(slot.get("status") or 0)
+        if size <= 0 or status not in (200, 206):
+            return None
+        offset = int(slot.get("stream_offset") or 0)
+        parsed = parse_byte_range(str(slot.get("content_range") or ""))
+        if parsed is not None:
+            start, limit, total = parsed[0] + offset, parsed[1], parsed[2]
+        else:
+            length = str(slot.get("content_length") or "")
+            if status != 200 or not length.isdigit():
+                return None
+            start, limit, total = offset, int(length), int(length)
+        if start + size > limit:
+            return None
+        return start, start + size, total
+
+    def _inflight_pieces(self) -> list[tuple[str, int, int, int | None]]:
+        """아직 끝나지 않은 요청이 받아 둔 구간 (url, start, end, total)."""
+        pieces = []
+        for key, path in list(self._chunk_paths.items()):
+            slot = self._cdp_meta.get(key)
+            if not slot:
+                continue
+            try:
+                size = path.stat().st_size
+            except OSError:
+                continue
+            piece = self._stream_piece(slot, size)
+            if piece is not None:
+                pieces.append((str(slot.get("url") or ""), *piece))
+        return pieces
+
+    def checkpoint_streams(self) -> int:
+        """수신 중인 요청이 지금까지 받은 부분을 조각으로 저장한다.
+
+        조각은 요청이 끝나야 저장된다. 누락 구간으로 되돌아가 다시 받는 요청은 영상 끝까지 이어지므로,
+        필요한 구간을 이미 지나갔어도 끝날 때까지는 받은 것으로 집계되지 않는다.
+        이후 바이트는 저장한 위치 다음부터 이어진다.
+        """
+        chunks = self._pending_chunks
+        self._pending_chunks = []
+        for sid, request_id, raw in chunks:
+            self._write_chunk(sid, request_id, raw)
+        saved = 0
+        for key, path in list(self._chunk_paths.items()):
+            slot = self._cdp_meta.get(key)
+            if not slot:
+                continue
+            url = str(slot.get("url") or "")
+            if self._direct_covers(url):
+                continue
+            try:
+                body = path.read_bytes()
+            except OSError:
+                continue
+            piece = self._stream_piece(slot, len(body))
+            if piece is None:
+                continue
+            start, end, total = piece
+            ctype = str(slot.get("content_type") or "")
+            request_range = str(slot.get("request_range") or "")
+            resource_type = str(slot.get("resource_type") or "")
+            if resource_type != "media" and not is_media_target(url, ctype) and looks_like_playback_request(
+                    url, resource_type, {"range": request_range}):
+                resource_type = "media"
+            if not should_save_media(url, 206, ctype, body, resource_type):
+                continue
+            self._chunk_paths.pop(key, None)
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            slot["stream_offset"] = int(slot.get("stream_offset") or 0) + len(body)
+            slot["checkpointed"] = True
+            self._store(url, 206, ctype, f"bytes {start}-{end - 1}/{'*' if total is None else total}",
+                        request_range, body, resource_type)
+            self._trace("stream_checkpoint", session_id=key[0], request_id=key[1], url=mask_url(url),
+                        start=start, end=end)
+            saved += 1
+        return saved
 
     def observed_media_urls(self) -> list[str]:
         return list(self._media_frames)
@@ -860,7 +992,7 @@ class PlaybackCapture:
 
     def assemble(self) -> dict[str, Any] | None:
         """전체 범위가 모인 본편만 하나의 mp4로 합친다."""
-        self.fill_gaps()
+        self.fill_gaps(final=True)
         progress = self.media_progress()
         if not progress["complete"]:
             return None
@@ -884,7 +1016,7 @@ class PlaybackCapture:
             elif p_url in target_urls:
                 is_match = True
             elif target_stem and media_stem(p_url) == target_stem:
-                if not p_total or not total or (min(p_total, total) / max(p_total, total) >= 0.9):
+                if not p_total or not total or p_total == total:
                     is_match = True
             if not is_match:
                 continue
@@ -1201,10 +1333,10 @@ class PlaybackCapture:
         slot["fragment"] = str(request.get("urlFragment") or "")
         slot["resource_type"] = _cdp_resource_type(str(event.get("type") or slot.get("resource_type") or ""))
         slot["headers"] = dict(headers or {})
-        if isinstance(headers, dict) and headers:
-            self._captured_headers[url] = dict(headers)
         if (slot["method"] != "OPTIONS" and slot["resource_type"] != "preflight"
                 and looks_like_playback_request(url, slot["resource_type"], headers)):
+            if isinstance(headers, dict) and headers:
+                self._captured_headers[url] = dict(headers)
             self._trace("cdp_request", session_id=sid, request_id=request_id, url=mask_url(url),
                         method=slot["method"], resource_type=slot["resource_type"],
                         request_range=slot["request_range"], has_fragment=bool(slot["fragment"]))
@@ -1509,6 +1641,7 @@ class PlaybackCapture:
         """포착된 미디어 URL에 대해 브라우저 세션/헤더 기반으로 직접 본문을 수신한다."""
         import urllib.request
         range_header = request_range_from_response(content_range)
+        self._direct_fetch_status = 0
         self._trace("fallback_start", url=mask_url(url), request_range=range_header,
                     content_range=content_range)
         if content_range and not range_header:
@@ -1556,9 +1689,13 @@ class PlaybackCapture:
                     req.add_header(k, v)
                 with urllib.request.urlopen(req, timeout=10) as resp:
                     body = validate(resp.read(), resp.status, resp.headers.get("Content-Range", ""))
+                    self._direct_fetch_status = 0
                     self._trace("fallback_direct_finished", url=mask_url(url), status=resp.status, bytes=len(body))
                     return body
             except Exception as exc:
+                code = getattr(exc, "code", None)
+                if isinstance(code, int):
+                    self._direct_fetch_status = code
                 detail = f"direct_fetch:{type(exc).__name__}: {mask_text(str(exc))[:200]}"
                 self._trace("fallback_direct_error", url=mask_url(url), error_type=type(exc).__name__,
                             error=mask_text(str(exc))[:300], status=getattr(exc, "code", None))
@@ -1904,13 +2041,13 @@ class PlaybackCapture:
             miss_start = (req_start or 0) + saved_bytes
             miss_end = req_end
             if miss_end is not None and miss_end > miss_start:
+                # 브라우저는 seek 나 버퍼 정책으로 요청을 취소하고 남은 범위를 새 요청으로 다시 받는다.
+                # 놓친 구간이 아니므로 _uncaptured 에 넣지 않는다. 넣으면 취소 한 번에 플레이어를 처음부터 다시 불러온다.
                 gap = (url, miss_start, miss_end)
                 if gap not in self._aborted_gaps:
                     self._aborted_gaps.append(gap)
-                self._uncaptured.append(gap)
                 self._trace("cdp_aborted_gap", session_id=sid, failed_request_id=request_id, url=mask_url(url),
                             missing_start=miss_start, missing_end=miss_end, saved_bytes=saved_bytes)
-                log(f"  [재생 캡처] 스트림 중단(ERR_ABORTED) 감지: 미수신 구간({miss_start}-{miss_end - 1}) 갭으로 추적")
 
         if saved:
             self._cdp_meta.pop(key, None)
@@ -1980,6 +2117,7 @@ class PlaybackCapture:
             "sid": sid,
             "stream_offset": int(slot.get("stream_offset") or 0),
             "deferred": bool(slot.get("deferred")),
+            "checkpointed": bool(slot.get("checkpointed")),
         })
 
     def _on_request(self, request) -> None:
@@ -2079,6 +2217,10 @@ class PlaybackCapture:
         resource_type = item["resource_type"]
         claim = item["claim"]
         body = self._take_chunk(item.get("sid"), request_id)
+        if not body and item.get("checkpointed"):
+            # 받은 바이트는 checkpoint_streams 가 이미 저장했다. 본문 전체를 다시 요청하지 않는다.
+            self._claimed.discard(claim)
+            return
         source = "stream" if body else ""
         expected_length = None
         parsed_range = parse_byte_range(content_range)
@@ -2247,11 +2389,32 @@ class PlaybackCapture:
                 reason = "not_media"
             self._note_skipped(url, status, ctype, len(body), reason)
             return
+        # 이 조각이 파일의 어느 구간인지. 200 은 본문 전체다.
+        parsed = parse_byte_range(content_range)
+        span: tuple[int, int] | None = None
+        span_key = ""
+        if status == 200:
+            span, span_key = (0, len(body)), media_group_key(url, len(body))
+        elif parsed is not None and parsed[2]:
+            span, span_key = (parsed[0], min(parsed[1], parsed[0] + len(body))), media_group_key(url, parsed[2])
         with self._io_lock:
             if key in self._seen:
                 self._note_skipped(url, status, ctype, len(body), "duplicate")
                 return
+            stored = self._stored_spans.get(span_key, []) if span else []
+            if span and any(start <= span[0] and span[1] <= end for start, end in stored):
+                # 플레이어를 다시 불러오거나 되감으면 같은 바이트가 다른 토큰·범위로 또 온다. 파일을 늘리지 않는다.
+                self._note_skipped(url, status, ctype, len(body), "already_covered")
+                return
             self._seen.add(key)
+            if span:
+                merged: list[tuple[int, int]] = []
+                for start, end in sorted([*stored, span]):
+                    if merged and start <= merged[-1][1]:
+                        merged[-1] = (merged[-1][0], max(merged[-1][1], end))
+                    else:
+                        merged.append((start, end))
+                self._stored_spans[span_key] = merged
             path = self.out_dir / saved_media_name(url, len(self.files) + 1, content_range)
             path.write_bytes(body)
             item = {

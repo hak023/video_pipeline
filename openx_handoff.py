@@ -21,7 +21,7 @@ from typing import Any, Callable
 from urllib.parse import parse_qs, urlsplit
 
 from diagnostics import attach_page_diagnostics, log_event, mask_text
-from playback_capture import PlaybackCapture
+from playback_capture import PlaybackCapture, missing_within
 from playwright.sync_api import Error as PlaywrightError, Page, sync_playwright
 from progress import log
 
@@ -53,6 +53,17 @@ PAUSE_PLAYER_DURING_DIRECT = True
 DIRECT_PAUSE_CHECK_SECONDS = 10.0
 # 한 바퀴가 이보다 오래 걸리면 Chrome/CDP 가 밀린 것이다. 원인 측정을 위해 기록한다.
 LOOP_STALL_WARN_SECONDS = 10.0
+# 화질 고정은 한 번 성공하면 플레이어가 유지한다. 그때까지만 이 간격으로, 이 횟수까지 시도한다.
+QUALITY_LOCK_SECONDS = 15.0
+QUALITY_LOCK_MAX_TRIES = 8
+# 수신이 이만큼 멈추면 이미 지나간 누락 구간을 직접 요청해 본다.
+GAP_RECOVERY_QUIET_SECONDS = 30.0
+GAP_FILL_INTERVAL_SECONDS = 20.0
+# 누락 구간으로 플레이어를 옮기는 간격과 전체 횟수.
+GAP_SEEK_INTERVAL_SECONDS = 20.0
+GAP_SEEK_MAX_ATTEMPTS = 10
+# 바이트 위치로 추정한 시각보다 이만큼 앞으로 옮긴다. 구간이 줄지 않으면 다음 값으로 한 번 더 시도하고 그만둔다.
+GAP_SEEK_PREROLL_SECONDS = (1.0, 10.0)
 # 재생 시도 뒤 이 시간 안에 플레이어가 만들어지지 않으면 로더에서 멈춘 것으로 본다.
 PLAYER_INIT_WAIT_SECONDS = 12.0
 # 멈춘 플레이어를 되살릴 때 지우는 저장소. 쿠키는 지우지 않는다.
@@ -209,6 +220,54 @@ _PAUSE_DIRECT_JS = """(url) => {
     });
     return n;
 }"""
+# 가장 높은 화질로 고정한다. 값이 이미 같으면 건드리지 않는다. 다시 지정하면 플레이어가 소스나 버퍼를 다시 받는다.
+_QUALITY_LOCK_BODY = """
+    let locked = false;
+    try {
+        if (typeof jwplayer === 'function') {
+            const jw = jwplayer();
+            if (jw && typeof jw.getQualityLevels === 'function' && typeof jw.setCurrentQuality === 'function') {
+                const pickBest = (levels) => {
+                    if (!Array.isArray(levels) || !levels.length) return -1;
+                    let bestIdx = -1, maxH = -1;
+                    for (let i = 0; i < levels.length; i++) {
+                        const lvl = levels[i] || {};
+                        if (/auto/i.test(lvl.label || '')) continue;
+                        const h = Number(lvl.height || lvl.width || 0) || (parseInt(lvl.label) || 0);
+                        if (h > maxH) { maxH = h; bestIdx = i; }
+                    }
+                    return bestIdx;
+                };
+                const apply = (levels) => {
+                    const best = pickBest(levels);
+                    if (best < 0) return false;
+                    // JW Player 가 시작할 때 읽는 키다. 플레이어를 다시 불러와도 처음부터 이 화질로 시작한다.
+                    const label = (levels[best] || {}).label;
+                    if (label) { try { localStorage.setItem('jwplayer.qualityLabel', String(label)); } catch (e) {} }
+                    const current = typeof jw.getCurrentQuality === 'function' ? jw.getCurrentQuality() : -1;
+                    if (current !== best) jw.setCurrentQuality(best);
+                    return true;
+                };
+                if (apply(jw.getQualityLevels() || [])) locked = true;
+                if (typeof jw.on === 'function' && !jw._quality_locked) {
+                    jw._quality_locked = true;
+                    jw.on('levels', (e) => { apply((e && e.levels) || jw.getQualityLevels() || []); });
+                    jw.on('levelsChanged', () => { apply(jw.getQualityLevels() || []); });
+                }
+            }
+        }
+    } catch (e) {}
+    try {
+        const hls = typeof window !== 'undefined' ? window.hls : null;
+        if (hls && Array.isArray(hls.levels) && hls.levels.length > 0) {
+            const top = hls.levels.length - 1;
+            // currentLevel 대입은 같은 레벨이어도 버퍼를 전부 비우고 다시 받는다. 다음 조각부터 적용되는 loadLevel 을 쓴다.
+            if (hls.autoLevelEnabled || hls.loadLevel !== top) hls.loadLevel = top;
+            locked = true;
+        }
+    } catch (e) {}
+"""
+_LOCK_QUALITY_JS = "() => {" + _QUALITY_LOCK_BODY + "    return locked;\n}"
 _PRIME_PLAYER_JS = """() => {
     const sels = ['#overlay', '#playback', '#player-button', '.play-button', '.vjs-big-play-button',
                   'button.play', '.jw-icon-display', '.jw-display-icon-container',
@@ -225,55 +284,13 @@ _PRIME_PLAYER_JS = """() => {
             n++;
         }
     } catch (e) {}
-    try {
-        if (typeof localStorage !== 'undefined') {
-            try { localStorage.setItem('jwplayer.quality', '1080p'); } catch (e) {}
-        }
-    } catch (e) {}
+    // 재생을 시작하기 전에 화질을 정한다. 재생 도중에 바꾸면 새 파일을 그 시각부터 받아 앞부분이 빈다.
+    (() => {""" + _QUALITY_LOCK_BODY + """        if (locked) n++;
+    })();
     try {
         if (typeof jwplayer === 'function') {
             const jw = jwplayer();
             if (jw && typeof jw.play === 'function') { jw.play(); n++; }
-            if (jw && typeof jw.getQualityLevels === 'function' && typeof jw.setCurrentQuality === 'function') {
-                const pickBest = (levels) => {
-                    if (!Array.isArray(levels) || !levels.length) return -1;
-                    let bestIdx = -1, maxH = -1;
-                    for (let i = 0; i < levels.length; i++) {
-                        const lvl = levels[i] || {};
-                        if (/auto/i.test(lvl.label || '')) continue;
-                        const h = Number(lvl.height || lvl.width || 0) || (parseInt(lvl.label) || 0);
-                        if (h > maxH) { maxH = h; bestIdx = i; }
-                    }
-                    return bestIdx >= 0 ? bestIdx : 0;
-                };
-                const levels = jw.getQualityLevels() || [];
-                const best = pickBest(levels);
-                if (best >= 0) { jw.setCurrentQuality(best); n++; }
-                if (typeof jw.on === 'function' && !jw._quality_locked) {
-                    jw._quality_locked = true;
-                    jw.on('levels', (e) => {
-                        const lvls = (e && e.levels) || (jw.getQualityLevels && jw.getQualityLevels()) || [];
-                        const b = pickBest(lvls);
-                        if (b >= 0 && typeof jw.setCurrentQuality === 'function') jw.setCurrentQuality(b);
-                    });
-                    jw.on('levelsChanged', (e) => {
-                        const lvls = jw.getQualityLevels ? jw.getQualityLevels() : [];
-                        const b = pickBest(lvls);
-                        if (b >= 0 && e && e.currentQuality !== b && typeof jw.setCurrentQuality === 'function') {
-                            jw.setCurrentQuality(b);
-                        }
-                    });
-                }
-            }
-        }
-    } catch (e) {}
-    try {
-        if (typeof window !== 'undefined' && window.hls) {
-            window.hls.autoLevelEnabled = false;
-            if (Array.isArray(window.hls.levels) && window.hls.levels.length > 0) {
-                window.hls.currentLevel = window.hls.levels.length - 1;
-                n++;
-            }
         }
     } catch (e) {}
     document.querySelectorAll('video').forEach(v => {
@@ -681,7 +698,10 @@ def _player_playback_ended(page) -> bool:
 
 
 def _lock_highest_quality(page) -> bool:
-    """플레이어(JWPlayer, Hls.js 등)의 화질을 최고 화질로 고정하여 버퍼링 시 저화질 다운그레이드를 방지한다."""
+    """플레이어(JWPlayer, Hls.js 등)의 화질을 최고 화질로 고정하여 버퍼링 시 저화질 다운그레이드를 방지한다.
+
+    플레이어 프레임에서 먼저 시도하고, 거기서 되면 다른 프레임(광고 등)은 건드리지 않는다.
+    """
     try:
         if page.is_closed():
             return False
@@ -693,122 +713,166 @@ def _lock_highest_quality(page) -> bool:
         for fr in getattr(page, "frames", []):
             if fr not in frames and fr != getattr(page, "main_frame", None):
                 frames.append(fr)
-        locked = False
         for fr in frames:
             try:
-                res = fr.evaluate("""() => {
-                    let ok = false;
-                    try {
-                        if (typeof localStorage !== 'undefined') {
-                            localStorage.setItem('jwplayer.quality', '1080p');
-                        }
-                    } catch (e) {}
-                    try {
-                        if (typeof jwplayer === 'function') {
-                            const jw = jwplayer();
-                            if (jw && typeof jw.getQualityLevels === 'function' && typeof jw.setCurrentQuality === 'function') {
-                                const levels = jw.getQualityLevels() || [];
-                                let bestIdx = -1, maxH = -1;
-                                for (let i = 0; i < levels.length; i++) {
-                                    const lvl = levels[i] || {};
-                                    if (/auto/i.test(lvl.label || '')) continue;
-                                    const h = Number(lvl.height || lvl.width || 0) || (parseInt(lvl.label) || 0);
-                                    if (h > maxH) { maxH = h; bestIdx = i; }
-                                }
-                                if (bestIdx >= 0) {
-                                    jw.setCurrentQuality(bestIdx);
-                                    ok = true;
-                                }
-                            }
-                        }
-                    } catch (e) {}
-                    try {
-                        if (typeof window !== 'undefined' && window.hls) {
-                            window.hls.autoLevelEnabled = false;
-                            if (Array.isArray(window.hls.levels) && window.hls.levels.length > 0) {
-                                window.hls.currentLevel = window.hls.levels.length - 1;
-                                ok = true;
-                            }
-                        }
-                    } catch (e) {}
-                    return ok;
-                }""")
-                if res:
-                    locked = True
+                if fr.evaluate(_LOCK_QUALITY_JS) is True:
+                    return True
             except Exception:
                 continue
-        return locked
+        return False
     except Exception:
         return False
 
 
-def _seek_player_to_gap(page, capture) -> bool:
-    """누락된 갭이 있을 때 브라우저 플레이어의 재생 위치를 갭 시작 위치로 점프시켜 브라우저 Range 재수신을 유도한다."""
+_SEEK_PLAYER_JS = """([targetTime, urls]) => {
+    try {
+        if (typeof jwplayer === 'function') {
+            const jw = jwplayer();
+            if (jw && typeof jw.seek === 'function') {
+                jw.seek(targetTime);
+                if (typeof jw.play === 'function') jw.play();
+                return true;
+            }
+        }
+    } catch (e) {}
+    // 한 번만 옮긴다. 두 번 옮기면 브라우저가 첫 요청을 취소하고 같은 범위를 또 요청한다.
+    // 광고 영상은 건드리지 않는다.
+    const videos = Array.from(document.querySelectorAll('video'));
+    let target = videos.find(v => urls.includes((v.currentSrc || v.src || '').split('#')[0]));
+    if (!target && videos.length === 1) target = videos[0];
+    if (!target) return false;
+    try {
+        target.currentTime = targetTime;
+        const p = target.play();
+        if (p && p.catch) p.catch(() => {});
+        return true;
+    } catch (e) {
+        return false;
+    }
+}"""
+
+
+def _seek_player_to_gap(page, capture, gap: tuple[int, int] | None = None, preroll: float = 1.0) -> bool:
+    """플레이어의 재생 위치를 누락 구간 앞으로 옮겨 브라우저가 그 범위를 다시 요청하게 한다.
+
+    gap 을 주지 않으면 첫 누락 구간으로 옮긴다. 바이트 위치를 재생 시각으로 바꾸는 계산은 추정이다.
+    """
     try:
         if page.is_closed():
             return False
         progress = capture.media_progress()
         total = int(progress.get("total") or 0)
-        gaps = progress.get("gaps") or []
-        if not total or not gaps:
+        if gap is None:
+            gaps = progress.get("gaps") or []
+            gap = gaps[0] if gaps else None
+        if not total or gap is None:
             return False
 
         duration = getattr(capture, "video_duration", None)
-        if duration is None or duration <= 0:
+        if not isinstance(duration, (int, float)) or duration <= 0:
             duration = _player_duration(page, capture)
             if duration is not None:
                 capture.video_duration = duration
         if not duration or duration <= 0:
             return False
 
-        gap_start, gap_end = gaps[0]
-        # 비트레이트 기준 시간(초) 환산, 재생 프리롤을 위해 1.0초 앞선 위치로 seek
-        target_time = max(0.0, (gap_start / total) * duration - 1.0)
+        gap_start, gap_end = gap
+        target_time = max(0.0, (gap_start / total) * duration - max(float(preroll), 0.0))
 
+        urls = [u for u in progress.get("urls") or [] if isinstance(u, str)]
+        main_url = progress.get("url")
+        if isinstance(main_url, str) and main_url and main_url not in urls:
+            urls.append(main_url)
+        frames = []
+        getter = getattr(capture, "media_frame", None)
+        if callable(getter):
+            for url in urls:
+                fr = getter(url)
+                if fr is not None and fr not in frames:
+                    frames.append(fr)
         handle = page.query_selector("#player_frame")
         player_fr = handle.content_frame() if handle is not None else None
-        target_frames = []
-        if player_fr is not None:
-            target_frames.append(player_fr)
-        for fr in getattr(page, "frames", []):
-            if fr not in target_frames and fr != getattr(page, "main_frame", None):
-                target_frames.append(fr)
+        if player_fr is not None and player_fr not in frames:
+            frames.append(player_fr)
 
-        seeked = False
-        for fr in target_frames:
+        for fr in frames:
             try:
-                res = fr.evaluate("""(targetTime) => {
-                    let done = false;
-                    try {
-                        if (typeof jwplayer === 'function') {
-                            const jw = jwplayer();
-                            if (jw && typeof jw.seek === 'function') {
-                                jw.seek(targetTime);
-                                if (typeof jw.play === 'function') jw.play();
-                                done = true;
-                            }
-                        }
-                    } catch (e) {}
-                    document.querySelectorAll('video').forEach(v => {
-                        try {
-                            v.currentTime = targetTime;
-                            const p = v.play();
-                            if (p && p.catch) p.catch(() => {});
-                            done = true;
-                        } catch (e) {}
-                    });
-                    return done;
-                }""", target_time)
-                if res:
-                    seeked = True
+                if fr.evaluate(_SEEK_PLAYER_JS, [target_time, urls]) is True:
+                    log(f"  [재생 캡처] 누락 구간({gap_start:,}~{gap_end:,}) 재수신 유도: "
+                        f"{target_time:.1f}초 지점으로 이동")
+                    return True
             except Exception:
                 continue
-        if seeked:
-            log(f"  [재생 캡처] 누락 갭({gap_start:,}~{gap_end:,}) 브라우저 재수신 유도: {target_time:.1f}초 지점으로 seek")
-        return seeked
+        return False
     except Exception as exc:
         log_event("playback_capture", "seek_to_gap_failed", mask_text(str(exc)), level="WARNING")
         return False
+
+
+class _GapSeeker:
+    """누락 구간으로 플레이어를 되돌리는 시도를 관리한다.
+
+    옮긴 뒤 그 구간이 줄지 않았으면 더 앞에서 한 번만 다시 시도하고 그만둔다.
+    같은 위치로 되풀이해 옮기면 이미 받은 뒷부분을 매번 다시 재생하고 다시 받는다.
+    """
+
+    def __init__(self) -> None:
+        self.attempts = 0
+        self.given_up = False
+        self._futile = 0
+        self._last_at = float("-inf")
+        self._target: tuple[int, int] | None = None
+        self._missing = 0
+
+    @staticmethod
+    def _live_gaps(progress: dict) -> list[tuple[int, int]]:
+        # 수신 중인 요청이 지나가고 있는 구간은 곧 채워진다. 그 구간으로는 옮기지 않는다.
+        gaps = progress.get("live_gaps")
+        if not isinstance(gaps, list):
+            gaps = progress.get("gaps") or []
+        return [(int(start), int(end)) for start, end in gaps]
+
+    def target_filled(self, progress: dict) -> bool:
+        """마지막으로 옮긴 구간을 다 받았는지. 다 받았으면 간격을 기다리지 않고 다음 구간으로 간다."""
+        if self._target is None:
+            return False
+        return missing_within(self._live_gaps(progress), *self._target) == 0
+
+    def step(self, page, capture, progress: dict, now: float, playback_ended: bool) -> bool:
+        if self.given_up:
+            return False
+        gaps = self._live_gaps(progress)
+        filled = self.target_filled(progress)
+        if not filled and now - self._last_at < GAP_SEEK_INTERVAL_SECONDS:
+            return False
+        if self._target is not None:
+            left = missing_within(gaps, *self._target)
+            self._futile = self._futile + 1 if left >= self._missing else 0
+            self._target = None
+        total = int(progress.get("total") or 0)
+        # 파일 끝까지 비어 있는 마지막 구간은 재생이 끝나기 전에는 브라우저가 아직 받지 않은 뒷부분이다.
+        tail_pending = bool(gaps) and total > 0 and gaps[-1][1] >= total
+        if tail_pending and not playback_ended:
+            return False
+        if not gaps:
+            return False
+        if self._futile >= len(GAP_SEEK_PREROLL_SECONDS) or self.attempts >= GAP_SEEK_MAX_ATTEMPTS:
+            self.given_up = True
+            log("  [재생 캡처] 플레이어를 옮겨도 누락 구간이 줄지 않아 재수신 유도를 그만둡니다.")
+            log_event("playback_capture", "gap_seek_given_up", "누락 구간 재수신 유도 중단", level="WARNING",
+                      attempts=self.attempts, gaps=len(gaps))
+            return False
+        gap = gaps[0]
+        self.attempts += 1
+        self._last_at = now
+        if not _seek_player_to_gap(page, capture, gap, GAP_SEEK_PREROLL_SECONDS[self._futile]):
+            self.given_up = True
+            log_event("playback_capture", "gap_seek_unavailable", "플레이어 재생 위치를 옮기지 못함",
+                      level="WARNING", gap_start=gap[0], gap_end=gap[1])
+            return False
+        self._target = gap
+        self._missing = gap[1] - gap[0]
+        return True
 
 
 def _pause_player_for_direct(page, capture, url: str) -> int:
@@ -860,13 +924,14 @@ def _capture_until_full(
     last_log = 0.0
     last_duration_check = float("-inf")
     last_ended_check = 0.0
-    last_gap_fill = 0.0
-    last_gap_seek = float("-inf")
+    last_gap_fill = float("-inf")
     last_quality_lock = float("-inf")
     last_pause_check = float("-inf")
     paused_for_direct = False
-    seek_attempts = 0
-    max_seek_attempts = 5
+    quality_locked = False
+    quality_tries = 0
+    seeker = _GapSeeker()
+    best_live = 0
     # 이 탭을 앞으로 가져오면 다른 재생 탭이 백그라운드로 내려가 요청이 멈출 수 있다.
     log("  [재생 캡처] 다른 재생 탭을 멈추지 않도록 이 탭을 앞으로 가져오지 않습니다.")
     while time.monotonic() < deadline:
@@ -877,9 +942,11 @@ def _capture_until_full(
             return
         if popup_watch is not None:
             popup_watch.close()
-        if now - last_quality_lock >= 15.0:
+        if (not quality_locked and quality_tries < QUALITY_LOCK_MAX_TRIES
+                and now - last_quality_lock >= QUALITY_LOCK_SECONDS):
             last_quality_lock = now
-            _lock_highest_quality(page)
+            quality_tries += 1
+            quality_locked = _lock_highest_quality(page)
         if max_duration_seconds > 0 and now - last_duration_check >= DURATION_CHECK_SECONDS:
             last_duration_check = now
             duration = _player_duration(page, capture)
@@ -897,6 +964,8 @@ def _capture_until_full(
             log("  [재생 캡처] 캡처하지 못한 미디어 구간이 있어 플레이어를 다시 불러옵니다.")
             _prime_embed_player(page, popup_watch, capture)
             primed = True
+            quality_locked = False
+            quality_tries = 0
         drain_started = time.monotonic()
         capture.drain(allow_browser_fallback=True)
         drain_seconds = time.monotonic() - drain_started
@@ -930,38 +999,61 @@ def _capture_until_full(
         if on_started is not None and (covered > 0 or tap_bytes > 0 or stream_bytes > 0):
             on_started()
             on_started = None
-        signature = (covered, tap_bytes, stream_bytes)
+        live_covered = progress.get("live_covered")
+        if isinstance(live_covered, int) and not isinstance(live_covered, bool):
+            best_live = max(best_live, live_covered)
+        # 플레이어를 누락 구간으로 되돌린 뒤에는 브라우저가 이미 받은 구간도 다시 받는다.
+        # 그 바이트를 수신으로 세면 정체 판정이 걸리지 않는다. 새로 채워진 범위만 진전으로 본다.
+        signature = (covered, tap_bytes, best_live if seeker.attempts else stream_bytes)
         if signature != last_signature:
             last_signature = signature
             quiet_since = now
         quiet = now - quiet_since
+        direct_busy = direct_state in ("pending", "streaming")
+
+        if seeker.attempts and not progress.get("complete") and progress.get("live_complete") is True:
+            # 되돌아가 다시 받는 요청은 영상 끝까지 이어진다. 누락 구간을 이미 지나갔으면 끝나기를 기다리지 않는다.
+            checkpoint = getattr(capture, "checkpoint_streams", None)
+            if callable(checkpoint) and checkpoint():
+                progress = capture.media_progress()
+                covered = int(progress.get("covered") or 0)
+                total = int(progress.get("total") or 0)
+        if seeker.attempts and progress.get("complete") is True:
+            log(f"  [재생 캡처] 누락 구간 재수신 완료: 본편 전체 수신 {covered}/{total} bytes")
+            capture.stop_reason = "complete"
+            return
 
         # 플레이어 종료 여부는 패킷 수신이 멈추었거나(quiet >= 3초) 15초 이상 경과 시에만 스로틀링하여 확인한다
+        playback_ended = False
         if total > 0 and (quiet >= 3.0 or now - last_ended_check >= 15.0):
             last_ended_check = now
-            if _player_playback_ended(page):
-                if hasattr(capture, "fill_gaps"):
+            playback_ended = _player_playback_ended(page)
+            if playback_ended:
+                # 재생이 끝난 뒤에는 매 바퀴 이 분기로 온다. 직접 요청은 간격을 두고 한다.
+                # 광고 영상이 끝난 채 남아 있으면 본편이 재생 중이어도 종료로 보인다. 수신이 멈췄을 때만 요청한다.
+                if (hasattr(capture, "fill_gaps") and not direct_busy and quiet >= 3.0
+                        and now - last_gap_fill >= GAP_FILL_INTERVAL_SECONDS):
                     capture.fill_gaps()
-                progress = capture.media_progress()
+                    last_gap_fill = time.monotonic()
+                    progress = capture.media_progress()
                 c_covered = int(progress.get("covered") or 0)
                 c_total = int(progress.get("total") or 0)
                 if progress.get("complete") or (c_total and c_covered / c_total >= 0.99):
                     log(f"  [재생 캡처] 브라우저 재생 종료 감지: 본편 수신 완료({c_covered}/{c_total} bytes)")
                     capture.stop_reason = "complete"
                     return
-                # 재생이 끝났으나 누락된 갭이 있으면 브라우저 Seek으로 해당 구간 재수신 유도
-                if progress.get("gaps") and seek_attempts < max_seek_attempts and now - last_gap_seek >= 10.0:
-                    last_gap_seek = now
-                    seek_attempts += 1
-                    if _seek_player_to_gap(page, capture):
-                        quiet_since = now
 
-        # 30초 이상 패킷 수신이 정체되었을 때 능동적으로 갭 복원 시도
-        if total > 0 and quiet >= 30.0 and now - last_gap_fill >= 20.0 and not progress.get("complete"):
-            last_gap_fill = now
-            if hasattr(capture, "fill_gaps"):
-                log("  [재생 캡처] 패킷 수신 정체 감지 (30s+): 누락된 구간(갭) 복원을 시도합니다...")
-                filled = capture.fill_gaps()
+        # 누락 구간 복원. 직접 다운로드가 받는 중이면 그쪽이 채우므로 건드리지 않는다.
+        if (total > 0 and not direct_busy and not progress.get("complete")
+                and ((playback_ended and quiet >= 3.0) or quiet >= GAP_RECOVERY_QUIET_SECONDS
+                     or seeker.target_filled(progress))):
+            # 재생 중에는 마지막 갭이 아직 받지 않은 뒷부분이다. 그 앞의 구멍만 직접 요청한다.
+            if (not playback_ended and quiet >= GAP_RECOVERY_QUIET_SECONDS and hasattr(capture, "fill_gaps")
+                    and len(progress.get("gaps") or []) > 1
+                    and now - last_gap_fill >= GAP_FILL_INTERVAL_SECONDS):
+                log("  [재생 캡처] 수신 정체(30초+): 이미 지나간 누락 구간을 직접 요청해 봅니다.")
+                filled = capture.fill_gaps(include_tail=False)
+                last_gap_fill = time.monotonic()
                 if filled:
                     progress = capture.media_progress()
                     c_covered = int(progress.get("covered") or 0)
@@ -970,12 +1062,12 @@ def _capture_until_full(
                         log(f"  [재생 캡처] 갭 복원 성공: 본편 수신 완료({c_covered}/{c_total} bytes)")
                         capture.stop_reason = "complete"
                         return
-            # 파이썬 직접 Range 요청이 실패(403 등)했거나 갭이 남아있을 때 브라우저 Seek으로 재수신 유도
-            if not progress.get("complete") and progress.get("gaps") and seek_attempts < max_seek_attempts and now - last_gap_seek >= 15.0:
-                last_gap_seek = now
-                seek_attempts += 1
-                if _seek_player_to_gap(page, capture):
-                    quiet_since = now
+            # 직접 요청이 거절(403 등)되면 플레이어를 그 구간으로 되돌려 브라우저가 다시 받게 한다.
+            # 되돌려도 정체 시간은 초기화하지 않는다. 구간이 채워지지 않으면 원래대로 90초에 멈춘다.
+            if not progress.get("complete") and seeker.step(page, capture, progress, now, playback_ended):
+                if seeker.attempts == 1:
+                    # 진전 기준이 바뀐 것만으로 정체 시간이 초기화되지 않게 한다.
+                    last_signature = (covered, tap_bytes, best_live)
 
         reason = streaming_stop_reason(
             quiet=quiet,
@@ -994,9 +1086,14 @@ def _capture_until_full(
             return
         if reason:
             if reason in ("stalled", "media_unreadable") and not progress.get("complete"):
-                if hasattr(capture, "fill_gaps"):
-                    log(f"  [재생 캡처] 중단({reason}) 전 최종 갭 복원을 시도합니다...")
-                    capture.fill_gaps()
+                if progress.get("live_complete") is True:
+                    # 열려 있는 요청이 남은 구간을 이미 다 받았다. 요청이 끝나지 않아 저장만 안 된 상태다.
+                    checkpoint = getattr(capture, "checkpoint_streams", None)
+                    if callable(checkpoint):
+                        checkpoint()
+                elif hasattr(capture, "fill_gaps") and not direct_busy:
+                    # 다음 기회가 없다. 한 번에 전부 채울 수 있을 때만 요청한다.
+                    capture.fill_gaps(final=True)
                 progress = capture.media_progress()
                 c_covered = int(progress.get("covered") or 0)
                 c_total = int(progress.get("total") or 0)
@@ -1004,13 +1101,6 @@ def _capture_until_full(
                     log(f"  [재생 캡처] 최종 갭 복원 성공: 본편 수신 완료({c_covered}/{c_total} bytes)")
                     capture.stop_reason = "complete"
                     return
-                # 중단 전 브라우저 Seek을 통한 마지막 재수신 시도
-                if progress.get("gaps") and seek_attempts < max_seek_attempts:
-                    seek_attempts += 1
-                    last_gap_seek = now
-                    if _seek_player_to_gap(page, capture):
-                        quiet_since = now
-                        continue
             capture.stop_reason = reason
             errors = " | ".join(progress.get("errors") or []) or getattr(capture, "cache_error", "") or "-"
             log(
@@ -1062,7 +1152,7 @@ def _capture_until_full(
                 direct_state=direct_state if isinstance(direct_state, str) else "",
             )
     if hasattr(capture, "fill_gaps") and not capture.media_progress().get("complete"):
-        capture.fill_gaps()
+        capture.fill_gaps(final=True)
         if capture.media_progress().get("complete"):
             capture.stop_reason = "complete"
             log("  [재생 캡처] 최종 갭 복원으로 본편 수신 완료")

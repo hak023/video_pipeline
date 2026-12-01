@@ -1398,26 +1398,198 @@ class StreamingDurationTests(unittest.TestCase):
             self.assertEqual(progress["covered"], 100000)
             self.assertFalse(progress["complete"])
 
-    def test_err_aborted_tracks_missing_range_in_aborted_gaps(self):
+    def test_err_aborted_is_recorded_but_does_not_reload_player(self):
         import playback_capture
 
         with tempfile.TemporaryDirectory() as directory:
             capture = playback_capture.PlaybackCapture(Path(directory))
             url = "https://cdn.test/video.mp4"
+            capture._store(url, 206, "video/mp4", "bytes 0-49/100", "bytes=0-", b"A" * 50, "media")
             capture._on_cdp_request(1, {
                 "requestId": "1", "type": "Media",
-                "request": {"url": url, "headers": {"Range": "bytes=0-"}},
+                "request": {"url": url, "headers": {"Range": "bytes=50-"}},
             })
             capture._on_cdp_response(1, {
                 "requestId": "1", "type": "Media",
                 "response": {"url": url, "status": 206, "mimeType": "video/mp4",
-                             "headers": {"content-range": "bytes 0-99/100"}},
+                             "headers": {"content-range": "bytes 50-99/100"}},
             })
+            # 브라우저가 seek 나 버퍼 정책으로 요청을 취소한 것이다. 남은 범위는 새 요청으로 다시 온다.
             capture._on_cdp_failed(1, {
                 "requestId": "1", "errorText": "net::ERR_ABORTED", "canceled": True,
             })
-            self.assertEqual(capture._aborted_gaps, [(url, 0, 100)])
-            self.assertIn((url, 0, 100), capture._uncaptured)
+            self.assertEqual(capture._aborted_gaps, [(url, 50, 100)])
+            self.assertEqual(capture._uncaptured, [])
+            frame = mock.Mock()
+            capture._media_frames[url] = frame
+            capture.drain()
+            self.assertFalse(capture.reload_untracked_player())
+            frame.evaluate.assert_not_called()
+
+    def test_re_received_bytes_do_not_create_another_piece(self):
+        import playback_capture
+
+        with tempfile.TemporaryDirectory() as directory:
+            capture = playback_capture.PlaybackCapture(Path(directory))
+            first = "https://cdn.test/1/tokenA/video.mp4"
+            again = "https://cdn.test/2/tokenB/video.mp4"
+            capture._store(first, 206, "video/mp4", "bytes 0-9/20", "bytes=0-", b"0123456789", "media")
+            capture._store(again, 206, "video/mp4", "bytes 2-7/20", "bytes=2-", b"234567", "media")
+            self.assertEqual(len(capture.files), 1)
+            self.assertEqual(len(list(Path(directory).iterdir())), 1)
+            self.assertEqual(capture.skipped[-1]["reason"], "already_covered")
+            # 일부만 겹치는 조각은 새 바이트가 있으므로 저장한다.
+            capture._store(again, 206, "video/mp4", "bytes 5-19/20", "bytes=5-", b"56789abcdefghij", "media")
+            self.assertEqual(len(capture.files), 2)
+            assembled = capture.assemble()
+            self.assertEqual(Path(assembled["path"]).read_bytes(), b"0123456789abcdefghij")
+
+    def test_same_name_files_with_different_sizes_are_not_assembled_together(self):
+        import playback_capture
+
+        with tempfile.TemporaryDirectory() as directory:
+            capture = playback_capture.PlaybackCapture(Path(directory))
+            capture._store("https://cdn.test/movie/video.mp4", 206, "video/mp4",
+                           "bytes 0-499999/1000000", "bytes=0-", b"M" * 500000, "media")
+            capture._store("https://ads.test/spot/video.mp4", 206, "video/mp4",
+                           "bytes 500000-994999/995000", "bytes=500000-", b"x" * 495000, "media")
+            with mock.patch.object(capture, "_fetch_media_direct", return_value=b""):
+                progress = capture.media_progress()
+                self.assertFalse(progress["complete"])
+                self.assertEqual(progress["covered"], 500000)
+                self.assertIsNone(capture.assemble())
+
+    def test_fill_gaps_leaves_tail_and_never_retries_a_rejected_url(self):
+        import urllib.error
+        import playback_capture
+
+        with tempfile.TemporaryDirectory() as directory:
+            capture = playback_capture.PlaybackCapture(Path(directory))
+            url = "https://cdn.test/video.mp4"
+            capture._store(url, 206, "video/mp4", "bytes 0-99/1000", "bytes=0-", b"A" * 100, "media")
+            capture._store(url, 206, "video/mp4", "bytes 200-299/1000", "bytes=200-", b"A" * 100, "media")
+            ranges = []
+
+            def deny(request, timeout=None):
+                ranges.append(request.get_header("Range"))
+                raise urllib.error.HTTPError(request.full_url, 403, "Forbidden", {}, None)
+
+            with mock.patch("urllib.request.urlopen", side_effect=deny), \
+                    mock.patch.object(playback_capture, "log"):
+                # 재생 중에는 마지막 갭(300~)이 아직 받지 않은 뒷부분이다.
+                self.assertEqual(capture.fill_gaps(include_tail=False), 0)
+                self.assertEqual(ranges, ["bytes=100-199"])
+                self.assertEqual(capture.fill_gaps(), 0)
+                self.assertEqual(capture.fill_gaps(include_tail=False), 0)
+            self.assertEqual(ranges, ["bytes=100-199"])
+
+    def test_inflight_stream_counts_as_live_and_checkpoint_saves_it(self):
+        import base64
+        import playback_capture
+
+        with tempfile.TemporaryDirectory() as directory:
+            capture = playback_capture.PlaybackCapture(Path(directory))
+            session = mock.Mock()
+            session.send.return_value = {"bufferedData": ""}
+            capture._wire_session(session)
+            sid = id(session)
+            url = "https://cdn.test/video.mp4"
+            capture._store(url, 206, "video/mp4", "bytes 0-3/12", "bytes=0-", b"0123", "media")
+            capture._store(url, 206, "video/mp4", "bytes 8-11/12", "bytes=8-", b"89ab", "media")
+            # 누락 구간(4~7)으로 되돌아간 요청. 영상 끝까지 이어지므로 한동안 끝나지 않는다.
+            capture._on_cdp_request(sid, {
+                "requestId": "9", "type": "Media",
+                "request": {"url": url, "headers": {"Range": "bytes=4-"}},
+            })
+            capture._on_cdp_response(sid, {
+                "requestId": "9", "type": "Media",
+                "response": {"url": url, "status": 206, "mimeType": "video/mp4",
+                             "headers": {"content-range": "bytes 4-11/12"}},
+            })
+            capture.drain()
+            capture._on_cdp_data(sid, {"requestId": "9", "data": base64.b64encode(b"4567").decode()})
+            capture.drain()
+            progress = capture.media_progress()
+            self.assertFalse(progress["complete"])
+            self.assertEqual(progress["gaps"], [(4, 8)])
+            self.assertEqual(progress["live_gaps"], [])
+            self.assertTrue(progress["live_complete"])
+
+            self.assertEqual(capture.checkpoint_streams(), 1)
+            self.assertTrue(capture.media_progress()["complete"])
+            # 요청이 뒤늦게 끝나도 이미 저장한 바이트를 다시 요청하거나 어긋나게 저장하지 않는다.
+            capture._on_cdp_data(sid, {"requestId": "9", "data": base64.b64encode(b"89ab").decode()})
+            with mock.patch.object(capture, "_fetch_media_direct") as fetch:
+                capture._on_cdp_finished(session, sid, {"requestId": "9"})
+                capture.drain()
+            fetch.assert_not_called()
+            self.assertEqual(Path(capture.assemble()["path"]).read_bytes(), b"0123456789ab")
+            self.assertEqual(len(capture.files), 3)
+
+    def test_gap_seeker_waits_for_playback_end_and_gives_up_without_progress(self):
+        import openx_handoff
+
+        page, capture = mock.Mock(), mock.Mock()
+        progress = {"total": 1000, "gaps": [(100, 200), (500, 1000)]}
+        seeker = openx_handoff._GapSeeker()
+        with mock.patch.object(openx_handoff, "_seek_player_to_gap", return_value=True) as seek, \
+                mock.patch.object(openx_handoff, "log"), mock.patch.object(openx_handoff, "log_event"):
+            # 재생 중에는 파일 끝까지 비어 있는 구간이 남아 있다. 브라우저가 아직 받는 중이므로 옮기지 않는다.
+            self.assertFalse(seeker.step(page, capture, progress, 0.0, False))
+            seek.assert_not_called()
+            self.assertTrue(seeker.step(page, capture, progress, 0.0, True))
+            self.assertFalse(seeker.step(page, capture, progress, 5.0, True))
+            self.assertTrue(seeker.step(page, capture, progress, 20.0, True))
+            self.assertFalse(seeker.step(page, capture, progress, 40.0, True))
+            self.assertFalse(seeker.step(page, capture, progress, 500.0, True))
+        self.assertTrue(seeker.given_up)
+        self.assertEqual([call.args[2:] for call in seek.call_args_list], [((100, 200), 1.0), ((100, 200), 10.0)])
+
+    def test_gap_seeker_moves_to_next_gap_as_soon_as_target_is_filled(self):
+        import openx_handoff
+
+        page, capture = mock.Mock(), mock.Mock()
+        seeker = openx_handoff._GapSeeker()
+        with mock.patch.object(openx_handoff, "_seek_player_to_gap", return_value=True) as seek, \
+                mock.patch.object(openx_handoff, "log"):
+            before = {"total": 1000, "gaps": [(100, 200), (500, 600)], "live_gaps": [(100, 200), (500, 600)]}
+            self.assertTrue(seeker.step(page, capture, before, 0.0, True))
+            # 수신 중인 요청이 첫 구간을 지나갔다. 저장은 아직이지만 다시 그 구간으로 옮기지 않는다.
+            after = {"total": 1000, "gaps": [(100, 200), (500, 600)], "live_gaps": [(500, 600)]}
+            self.assertTrue(seeker.target_filled(after))
+            self.assertTrue(seeker.step(page, capture, after, 1.0, False))
+        self.assertEqual([call.args[2:] for call in seek.call_args_list], [((100, 200), 1.0), ((500, 600), 1.0)])
+
+    def test_capture_stops_when_seeking_back_only_re_receives_known_bytes(self):
+        import openx_handoff
+
+        capture = mock.Mock(media_seen=1, tap_inflight=0, tap_bytes=0, stop_reason="", cache_error="")
+        page = mock.Mock()
+        seek = mock.Mock(return_value=True)
+        clock = [0.0]
+        stream_bytes = [900]
+        capture.media_progress.side_effect = lambda: {
+            "covered": 900, "total": 1000, "complete": False, "gaps": [(100, 200)],
+            "stream_bytes": stream_bytes[0],
+        }
+
+        def wait(ms):
+            clock[0] = round(clock[0] + ms / 1000, 3)
+            # 되돌아간 플레이어가 이미 받은 구간을 계속 다시 받는다. 누락 구간은 채워지지 않는다.
+            if seek.call_count:
+                stream_bytes[0] += 10
+
+        page.wait_for_timeout.side_effect = wait
+        with mock.patch("time.monotonic", side_effect=lambda: clock[0]), \
+                mock.patch.object(openx_handoff, "log"), mock.patch.object(openx_handoff, "log_event"), \
+                mock.patch.object(openx_handoff, "_lock_highest_quality", return_value=True), \
+                mock.patch.object(openx_handoff, "_log_player_state", return_value=None), \
+                mock.patch.object(openx_handoff, "_player_playback_ended", return_value=True), \
+                mock.patch.object(openx_handoff, "_seek_player_to_gap", seek):
+            openx_handoff._capture_until_full(page, capture, max_seconds=3600, max_duration_seconds=0)
+        self.assertEqual(capture.stop_reason, "stalled")
+        self.assertEqual(seek.call_count, 2)
+        self.assertLess(clock[0], 100)
 
     def test_fill_gaps_recovers_missing_chunks_and_completes(self):
         import playback_capture
@@ -1486,7 +1658,7 @@ class StreamingDurationTests(unittest.TestCase):
         seeked = openx_handoff._seek_player_to_gap(page, capture)
         self.assertTrue(seeked)
         self.assertEqual(len(evaluated_args), 1)
-        self.assertAlmostEqual(evaluated_args[0], 49.0)
+        self.assertAlmostEqual(evaluated_args[0][0], 49.0)
 
         # 갭이 없는 경우 seek하지 않음
         capture.media_progress.return_value = {"total": 1000, "covered": 1000, "gaps": []}
