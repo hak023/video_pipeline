@@ -1476,12 +1476,14 @@ class StreamingDurationTests(unittest.TestCase):
 
             with mock.patch("urllib.request.urlopen", side_effect=deny), \
                     mock.patch.object(playback_capture, "log"):
+                self.assertFalse(capture.gap_fill_exhausted())
                 # 재생 중에는 마지막 갭(300~)이 아직 받지 않은 뒷부분이다.
                 self.assertEqual(capture.fill_gaps(include_tail=False), 0)
                 self.assertEqual(ranges, ["bytes=100-199"])
                 self.assertEqual(capture.fill_gaps(), 0)
                 self.assertEqual(capture.fill_gaps(include_tail=False), 0)
             self.assertEqual(ranges, ["bytes=100-199"])
+            self.assertTrue(capture.gap_fill_exhausted())
 
     def test_inflight_stream_counts_as_live_and_checkpoint_saves_it(self):
         import base64
@@ -1591,6 +1593,183 @@ class StreamingDurationTests(unittest.TestCase):
         self.assertEqual(seek.call_count, 2)
         self.assertLess(clock[0], 100)
 
+    def _open_stream(self, capture, sid, request_id, url, content_range, body=b""):
+        import base64
+
+        capture._on_cdp_request(sid, {"requestId": request_id, "type": "Media",
+                                      "request": {"url": url, "headers": {"Range": "bytes=0-"}}})
+        capture._on_cdp_response(sid, {"requestId": request_id, "type": "Media", "response": {
+            "url": url, "status": 206, "mimeType": "video/mp4", "headers": {"content-range": content_range}}})
+        capture.drain()
+        if body:
+            capture._on_cdp_data(sid, {"requestId": request_id, "data": base64.b64encode(body).decode()})
+            capture.drain()
+
+    def test_stream_of_smaller_file_is_reported_as_off_main(self):
+        import time
+        import playback_capture
+
+        with tempfile.TemporaryDirectory() as directory:
+            capture = playback_capture.PlaybackCapture(Path(directory))
+            session = mock.Mock()
+            session.send.return_value = {"bufferedData": ""}
+            capture._wire_session(session)
+            sid = id(session)
+            capture._store("https://cdn.test/1/a/7000.mp4", 206, "video/mp4", "bytes 0-99/7000", "bytes=0-",
+                           b"A" * 100, "media")
+            with mock.patch.object(capture, "_start_direct_media_download"):
+                # 플레이어가 낮은 화질 파일로 내려갔다. 그 바이트는 본편 수신이 아니다.
+                self._open_stream(capture, sid, "1", "https://cdn.test/2/b/1200.mp4", "bytes 0-1199/1200", b"low!")
+                progress = capture.media_progress()
+                self.assertTrue(progress["off_main_stream"])
+                self.assertFalse(progress["unplaced_stream"])
+                self.assertEqual(progress["live_covered"], 100)
+                # 끝났다는 이벤트 없이 사라진 요청을 계속 수신 중으로 보지 않는다.
+                with mock.patch("time.monotonic", return_value=time.monotonic() + 31):
+                    self.assertFalse(capture.media_progress()["off_main_stream"])
+                # 더 큰 파일은 그쪽이 본편일 수 있다.
+                self._open_stream(capture, sid, "2", "https://cdn.test/3/c/9000.mp4", "bytes 0-8999/9000", b"high")
+                self.assertTrue(capture.media_progress()["unplaced_stream"])
+
+    def test_uncaptured_range_of_abandoned_file_does_not_reload_player(self):
+        import playback_capture
+
+        with tempfile.TemporaryDirectory() as directory:
+            capture = playback_capture.PlaybackCapture(Path(directory))
+            session = mock.Mock()
+            session.send.return_value = {"bufferedData": ""}
+            capture._wire_session(session)
+            low = "https://cdn.test/1/a/1200.mp4"
+            high = "https://cdn.test/2/b/9000.mp4"
+            frame = mock.Mock()
+            capture._media_frames[low] = frame
+            capture._media_frames[high] = frame
+            # 직접 다운로드는 처음 본 낮은 화질 주소로 시작했다가 403 으로 끝났다.
+            capture._direct_download_url = low
+            capture._direct_total = 1200
+            capture._direct_state = "failed"
+            # 화질을 올리면서 브라우저가 낮은 화질 요청을 취소했다. 그때까지 받은 바이트는 캡처하지 못했다.
+            capture._uncaptured.append((low, 0, 300))
+            with mock.patch.object(capture, "_start_direct_media_download"):
+                self._open_stream(capture, id(session), "1", high, "bytes 0-8999/9000", b"high")
+                capture.drain()
+                self.assertFalse(capture.reload_untracked_player())
+            frame.evaluate.assert_not_called()
+
+    def test_bytes_of_unfinished_requests_survive_reload_and_summary(self):
+        import playback_capture
+
+        with tempfile.TemporaryDirectory() as directory:
+            capture = playback_capture.PlaybackCapture(Path(directory))
+            session = mock.Mock()
+            session.send.return_value = {"bufferedData": ""}
+            capture._wire_session(session)
+            sid = id(session)
+            url = "https://cdn.test/video.mp4"
+            frame = mock.Mock()
+            capture._media_frames[url] = frame
+            with mock.patch.object(capture, "_start_direct_media_download"), \
+                    mock.patch.object(capture, "_fetch_media_direct", return_value=b""):
+                self._open_stream(capture, sid, "1", url, "bytes 0-11/12", b"012345")
+                # 다시 불러오면 이전 문서의 요청은 끝났다는 이벤트 없이 사라진다.
+                capture._untracked_media.append(url)
+                self.assertTrue(capture.reload_untracked_player())
+                self.assertEqual([item["content_range"] for item in capture.files], ["bytes 0-5/12"])
+                self._open_stream(capture, sid, "2", url, "bytes 6-11/12", b"6789")
+                result = capture.summary()
+            self.assertEqual([item["content_range"] for item in result["files"]],
+                             ["bytes 0-5/12", "bytes 6-9/12"])
+            self.assertEqual(result["covered"], 10)
+            self.assertFalse(result["complete"])
+
+    def test_gap_seeker_does_not_wait_for_tail_that_will_not_arrive(self):
+        import openx_handoff
+
+        page, capture = mock.Mock(), mock.Mock()
+        progress = {"total": 1000, "gaps": [(800, 1000)]}
+        seeker = openx_handoff._GapSeeker()
+        with mock.patch.object(openx_handoff, "_seek_player_to_gap", return_value=True) as seek, \
+                mock.patch.object(openx_handoff, "log"), mock.patch.object(openx_handoff, "log_event"):
+            # 재생 중이고 뒷부분만 비어 있으면 브라우저가 받을 차례를 기다린다. 일시적인 정체도 마찬가지다.
+            self.assertFalse(seeker.step(page, capture, progress, 0.0, False))
+            self.assertFalse(seeker.step(page, capture, progress, 0.0, False, stalled=True))
+            # 플레이어가 다른 파일을 받고 있으면 기다려도 오지 않는다.
+            self.assertTrue(seeker.step(page, capture, progress, 0.0, False, off_main=True))
+            # 옮기면 재생 종료 상태가 풀린다. 구간이 줄지 않았으면 그래도 더 앞에서 다시 시도한다.
+            self.assertTrue(seeker.step(page, capture, progress, 20.0, False))
+            self.assertFalse(seeker.step(page, capture, progress, 40.0, False))
+        self.assertTrue(seeker.given_up)
+        self.assertEqual([call.args[2:] for call in seek.call_args_list], [((800, 1000), 1.0), ((800, 1000), 10.0)])
+
+    def test_gap_seeker_moves_further_back_when_seek_landed_past_gap_start(self):
+        import openx_handoff
+
+        page, capture = mock.Mock(), mock.Mock()
+        seeker = openx_handoff._GapSeeker()
+        with mock.patch.object(openx_handoff, "_seek_player_to_gap", return_value=True) as seek, \
+                mock.patch.object(openx_handoff, "log"):
+            self.assertTrue(seeker.step(page, capture, {"total": 1000, "gaps": [(100, 200), (500, 600)]}, 0.0, True))
+            # 브라우저가 140 부터 받았다. 바이트 위치로 추정한 재생 시각이 40 바이트만큼 늦었다.
+            landed_late = {"total": 1000, "gaps": [(100, 140), (500, 600)]}
+            self.assertTrue(seeker.step(page, capture, landed_late, 20.0, True))
+            # 다른 구간에는 그 보정을 가져가지 않는다.
+            self.assertTrue(seeker.step(page, capture, {"total": 1000, "gaps": [(500, 600)]}, 21.0, True))
+        self.assertEqual([(call.args[2], call.kwargs["lead_bytes"]) for call in seek.call_args_list],
+                         [((100, 200), 0), ((100, 140), 50), ((500, 600), 0)])
+
+    def test_capture_restores_quality_instead_of_waiting_on_smaller_file(self):
+        import openx_handoff
+
+        capture = mock.Mock(media_seen=1, tap_inflight=0, tap_bytes=0, stop_reason="", cache_error="")
+        capture.gap_fill_exhausted.return_value = True
+        page = mock.Mock()
+        clock = [0.0]
+        stream_bytes = [800]
+        seek_times = []
+        capture.media_progress.side_effect = lambda: {
+            "covered": 800, "total": 1000, "complete": False, "gaps": [(800, 1000)],
+            "live_covered": 800, "live_gaps": [(800, 1000)], "live_complete": False,
+            "off_main_stream": True, "unplaced_stream": False, "stream_bytes": stream_bytes[0],
+        }
+
+        def wait(ms):
+            clock[0] = round(clock[0] + ms / 1000, 3)
+            # 낮은 화질 파일은 계속 들어온다. 본편은 800 에서 멈춰 있다.
+            stream_bytes[0] += 10
+
+        def seek(*_args, **_kwargs):
+            seek_times.append(clock[0])
+            return True
+
+        page.wait_for_timeout.side_effect = wait
+        with mock.patch("time.monotonic", side_effect=lambda: clock[0]), \
+                mock.patch.object(openx_handoff, "log"), mock.patch.object(openx_handoff, "log_event"), \
+                mock.patch.object(openx_handoff, "_lock_highest_quality", return_value=True), \
+                mock.patch.object(openx_handoff, "_log_player_state", return_value=None), \
+                mock.patch.object(openx_handoff, "_player_playback_ended", return_value=False), \
+                mock.patch.object(openx_handoff, "_seek_player_to_gap", side_effect=seek):
+            openx_handoff._capture_until_full(page, capture, max_seconds=7200, max_duration_seconds=0)
+        # 낮은 화질 재생이 끝날 때까지 기다리지 않고 15초 만에 되돌리며, 되돌려지지 않으면 90초에 멈춘다.
+        self.assertEqual(seek_times, [15.0, 35.0])
+        self.assertEqual(capture.stop_reason, "stalled")
+        self.assertEqual(clock[0], 90)
+        capture.fill_gaps.assert_called_once_with(final=True)
+
+    def test_99_percent_is_not_complete_when_a_gap_is_too_large_to_pad(self):
+        import openx_handoff
+        import playback_capture
+
+        state = dict(quiet=10, complete=False, covered=995, total=1000, media_seen=1, inflight=0)
+        self.assertEqual(openx_handoff.streaming_stop_reason(**state), "complete")
+        # 조립이 채울 수 없는 구간이 남았으면 끝내지 않는다. 끝내면 조립에서 실패한다.
+        self.assertEqual(openx_handoff.streaming_stop_reason(**state, paddable=False), "")
+        big = playback_capture.ASSEMBLE_PAD_MAX_BYTES + 1
+        total = big * 200
+        self.assertFalse(openx_handoff._nearly_complete(
+            {"covered": total - big, "total": total, "gaps": [(total - big, total)]}))
+        self.assertTrue(openx_handoff._nearly_complete(
+            {"covered": total - 10, "total": total, "gaps": [(total - 10, total)]}))
+
     def test_fill_gaps_recovers_missing_chunks_and_completes(self):
         import playback_capture
 
@@ -1659,6 +1838,10 @@ class StreamingDurationTests(unittest.TestCase):
         self.assertTrue(seeked)
         self.assertEqual(len(evaluated_args), 1)
         self.assertAlmostEqual(evaluated_args[0][0], 49.0)
+
+        # 지난번에 100 바이트 늦게 떨어졌으면 그만큼(10초) 더 앞으로 옮긴다.
+        self.assertTrue(openx_handoff._seek_player_to_gap(page, capture, (500, 1000), 1.0, lead_bytes=100))
+        self.assertAlmostEqual(evaluated_args[1][0], 39.0)
 
         # 갭이 없는 경우 seek하지 않음
         capture.media_progress.return_value = {"total": 1000, "covered": 1000, "gaps": []}

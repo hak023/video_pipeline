@@ -21,7 +21,7 @@ from typing import Any, Callable
 from urllib.parse import parse_qs, urlsplit
 
 from diagnostics import attach_page_diagnostics, log_event, mask_text
-from playback_capture import PlaybackCapture, missing_within
+from playback_capture import ASSEMBLE_PAD_MAX_BYTES, PlaybackCapture, missing_within
 from playwright.sync_api import Error as PlaywrightError, Page, sync_playwright
 from progress import log
 
@@ -60,10 +60,15 @@ QUALITY_LOCK_MAX_TRIES = 8
 GAP_RECOVERY_QUIET_SECONDS = 30.0
 GAP_FILL_INTERVAL_SECONDS = 20.0
 # 누락 구간으로 플레이어를 옮기는 간격과 전체 횟수.
+# 토큰이 바뀔 때마다 화질이 내려가는 플레이어는 긴 영상에서 여러 번 되돌려야 한다.
 GAP_SEEK_INTERVAL_SECONDS = 20.0
-GAP_SEEK_MAX_ATTEMPTS = 10
+GAP_SEEK_MAX_ATTEMPTS = 30
 # 바이트 위치로 추정한 시각보다 이만큼 앞으로 옮긴다. 구간이 줄지 않으면 다음 값으로 한 번 더 시도하고 그만둔다.
 GAP_SEEK_PREROLL_SECONDS = (1.0, 10.0)
+# 추정이 어긋난 만큼 더 앞으로 옮길 때의 상한.
+GAP_SEEK_MAX_LEAD_SECONDS = 300.0
+# 본편 수신이 이만큼 멈춘 채 더 작은 파일만 받고 있으면 화질이 내려간 것으로 보고 되돌린다.
+QUALITY_DEVIATION_SECONDS = 15.0
 # 재생 시도 뒤 이 시간 안에 플레이어가 만들어지지 않으면 로더에서 멈춘 것으로 본다.
 PLAYER_INIT_WAIT_SECONDS = 12.0
 # 멈춘 플레이어를 되살릴 때 지우는 저장소. 쿠키는 지우지 않는다.
@@ -249,10 +254,23 @@ _QUALITY_LOCK_BODY = """
                     return true;
                 };
                 if (apply(jw.getQualityLevels() || [])) locked = true;
-                if (typeof jw.on === 'function' && !jw._quality_locked) {
-                    jw._quality_locked = true;
-                    jw.on('levels', (e) => { apply((e && e.levels) || jw.getQualityLevels() || []); });
-                    jw.on('levelsChanged', () => { apply(jw.getQualityLevels() || []); });
+                if (typeof jw.on === 'function') {
+                    // 플레이어가 setup() 을 다시 하면 붙여 둔 리스너가 모두 지워진다.
+                    // 같은 함수를 떼고 다시 붙여, 지워졌으면 복구되고 남아 있으면 한 번만 걸리게 한다.
+                    const hooks = jw._qualityHooks || (jw._qualityHooks = {
+                        levels: (e) => { apply((e && e.levels) || jw.getQualityLevels() || []); },
+                        changed: () => { apply(jw.getQualityLevels() || []); },
+                    });
+                    if (typeof jw.off === 'function') {
+                        jw.off('levels', hooks.levels);
+                        jw.off('levelsChanged', hooks.changed);
+                        jw.on('levels', hooks.levels);
+                        jw.on('levelsChanged', hooks.changed);
+                    } else if (!jw._quality_locked) {
+                        jw._quality_locked = true;
+                        jw.on('levels', hooks.levels);
+                        jw.on('levelsChanged', hooks.changed);
+                    }
                 }
             }
         }
@@ -616,11 +634,13 @@ def streaming_stop_reason(
     tap_bytes: int = 0,
     stream_bytes: int = 0,
     recovery_failed: bool = False,
+    paddable: bool = True,
 ) -> str:
     """수신이 멈춘 이유. 빈 문자열이면 계속 기다린다.
 
     미디어 응답을 보기만 하고 본문이 아직 없으면 45초에 끊지 않는다.
     그때 끊으면 재생은 됐는데 저장은 0인 채로 끝난다.
+    paddable 은 남은 누락 구간을 조립 단계가 채울 수 있는지다.
     """
     if inflight:
         return ""
@@ -629,8 +649,9 @@ def streaming_stop_reason(
     # 대체 수신까지 실패했고 받은 바이트가 없으면 더 기다려도 처음 구간을 채울 수 없다.
     if recovery_failed and quiet >= 10 and not (covered or tap_bytes or stream_bytes):
         return "recovery_failed"
-    # 99% 이상 수신된 상태에서 10초 이상 추가 패킷이 없으면(재생 완료 상태) 조립 완료로 판정
-    if total and (covered / total >= 0.99) and quiet >= 10:
+    # 99% 이상 수신된 상태에서 10초 이상 추가 패킷이 없으면(재생 완료 상태) 조립 완료로 판정.
+    # 큰 파일의 1% 는 수십 MB 다. 조립이 채울 수 없는 구간이 남았으면 완료가 아니라 복원 대상이다.
+    if total and paddable and (covered / total >= 0.99) and quiet >= 10:
         return "complete"
     if quiet >= 90 and (covered > 0 or tap_bytes > 0 or stream_bytes > 0 or total):
         return "stalled"
@@ -639,6 +660,23 @@ def streaming_stop_reason(
     if quiet >= 90 and not (covered or total or tap_bytes or stream_bytes):
         return "media_unreadable"
     return ""
+
+
+def _gaps_paddable(progress: dict) -> bool:
+    """남은 누락 구간이 모두 조립 단계가 0 으로 채워 넘어갈 수 있는 크기인지."""
+    gaps = progress.get("gaps")
+    if not isinstance(gaps, list):
+        return True
+    return all(end - start <= ASSEMBLE_PAD_MAX_BYTES for start, end in gaps)
+
+
+def _nearly_complete(progress: dict) -> bool:
+    """본편을 다 받았거나, 99% 이상 받았고 남은 구간은 조립이 채울 수 있는지."""
+    if progress.get("complete"):
+        return True
+    covered = int(progress.get("covered") or 0)
+    total = int(progress.get("total") or 0)
+    return bool(total and covered / total >= 0.99 and _gaps_paddable(progress))
 
 
 def _player_duration(page, capture) -> float | None:
@@ -725,6 +763,8 @@ def _lock_highest_quality(page) -> bool:
 
 
 _SEEK_PLAYER_JS = """([targetTime, urls]) => {
+    // 화질이 내려가 있으면 먼저 되돌린다. 그대로 옮기면 브라우저가 낮은 화질 파일만 다시 받는다.
+    (() => {""" + _QUALITY_LOCK_BODY + """    })();
     try {
         if (typeof jwplayer === 'function') {
             const jw = jwplayer();
@@ -752,10 +792,12 @@ _SEEK_PLAYER_JS = """([targetTime, urls]) => {
 }"""
 
 
-def _seek_player_to_gap(page, capture, gap: tuple[int, int] | None = None, preroll: float = 1.0) -> bool:
+def _seek_player_to_gap(page, capture, gap: tuple[int, int] | None = None, preroll: float = 1.0,
+                        lead_bytes: int = 0) -> bool:
     """플레이어의 재생 위치를 누락 구간 앞으로 옮겨 브라우저가 그 범위를 다시 요청하게 한다.
 
     gap 을 주지 않으면 첫 누락 구간으로 옮긴다. 바이트 위치를 재생 시각으로 바꾸는 계산은 추정이다.
+    비트레이트가 일정하지 않은 영상에서는 어긋나므로, 어긋난 만큼을 lead_bytes 로 받아 보정한다.
     """
     try:
         if page.is_closed():
@@ -777,7 +819,9 @@ def _seek_player_to_gap(page, capture, gap: tuple[int, int] | None = None, prero
             return False
 
         gap_start, gap_end = gap
-        target_time = max(0.0, (gap_start / total) * duration - max(float(preroll), 0.0))
+        # lead_bytes 는 지난번에 옮긴 위치가 구간 시작보다 뒤에 떨어진 만큼이다. 그만큼 더 앞으로 옮긴다.
+        lead_seconds = min(max(int(lead_bytes), 0) / total * duration, GAP_SEEK_MAX_LEAD_SECONDS)
+        target_time = max(0.0, (gap_start / total) * duration - lead_seconds - max(float(preroll), 0.0))
 
         urls = [u for u in progress.get("urls") or [] if isinstance(u, str)]
         main_url = progress.get("url")
@@ -814,6 +858,7 @@ class _GapSeeker:
 
     옮긴 뒤 그 구간이 줄지 않았으면 더 앞에서 한 번만 다시 시도하고 그만둔다.
     같은 위치로 되풀이해 옮기면 이미 받은 뒷부분을 매번 다시 재생하고 다시 받는다.
+    구간이 줄긴 했는데 시작 부분이 남았으면, 옮긴 위치가 그만큼 늦었던 것이므로 다음에는 그만큼 더 앞으로 옮긴다.
     """
 
     def __init__(self) -> None:
@@ -823,6 +868,8 @@ class _GapSeeker:
         self._last_at = float("-inf")
         self._target: tuple[int, int] | None = None
         self._missing = 0
+        self._lead = 0
+        self._lead_start = -1
 
     @staticmethod
     def _live_gaps(progress: dict) -> list[tuple[int, int]]:
@@ -838,21 +885,35 @@ class _GapSeeker:
             return False
         return missing_within(self._live_gaps(progress), *self._target) == 0
 
-    def step(self, page, capture, progress: dict, now: float, playback_ended: bool) -> bool:
+    def step(self, page, capture, progress: dict, now: float, playback_ended: bool, *,
+             stalled: bool = False, off_main: bool = False) -> bool:
+        """누락 구간으로 옮길 때가 됐으면 옮긴다.
+
+        stalled 는 수신이 오래 멈췄다는 뜻이고, off_main 은 플레이어가 본편이 아닌 파일을 받고 있다는 뜻이다.
+        """
         if self.given_up:
             return False
         gaps = self._live_gaps(progress)
         filled = self.target_filled(progress)
         if not filled and now - self._last_at < GAP_SEEK_INTERVAL_SECONDS:
             return False
+        retry = False
         if self._target is not None:
-            left = missing_within(gaps, *self._target)
-            self._futile = self._futile + 1 if left >= self._missing else 0
+            start, end = self._target
+            retry = missing_within(gaps, start, end) >= self._missing
+            self._futile = self._futile + 1 if retry else 0
+            head = next((gap for gap in gaps if gap[0] <= start < gap[1]), None)
+            if not retry and head is not None and head[1] < end:
+                # 받기는 했는데 구간 시작보다 뒤에서부터 받았다. 바이트 위치로 추정한 시각이 실제보다 늦었다.
+                self._lead = int((self._lead + head[1] - start) * 1.25)
+                self._lead_start = start
             self._target = None
         total = int(progress.get("total") or 0)
-        # 파일 끝까지 비어 있는 마지막 구간은 재생이 끝나기 전에는 브라우저가 아직 받지 않은 뒷부분이다.
+        # 파일 끝까지 비어 있는 마지막 구간은 재생 중이면 브라우저가 곧 받을 뒷부분이라 기다린다.
+        # 옮긴 뒤에도 줄지 않았거나, 옮긴 뒤 수신이 멈췄거나, 다른 파일을 받고 있으면 기다려도 오지 않는다.
         tail_pending = bool(gaps) and total > 0 and gaps[-1][1] >= total
-        if tail_pending and not playback_ended:
+        if (tail_pending and not playback_ended
+                and not (retry or off_main or (stalled and self.attempts))):
             return False
         if not gaps:
             return False
@@ -865,7 +926,8 @@ class _GapSeeker:
         gap = gaps[0]
         self.attempts += 1
         self._last_at = now
-        if not _seek_player_to_gap(page, capture, gap, GAP_SEEK_PREROLL_SECONDS[self._futile]):
+        lead = self._lead if gap[0] == self._lead_start else 0
+        if not _seek_player_to_gap(page, capture, gap, GAP_SEEK_PREROLL_SECONDS[self._futile], lead_bytes=lead):
             self.given_up = True
             log_event("playback_capture", "gap_seek_unavailable", "플레이어 재생 위치를 옮기지 못함",
                       level="WARNING", gap_start=gap[0], gap_end=gap[1])
@@ -919,7 +981,9 @@ def _capture_until_full(
     if max_seconds is None:
         max_seconds = CAPTURE_MAX_SECONDS
     deadline = time.monotonic() + max(int(max_seconds), 1)
-    last_signature = None
+    last_main = None
+    last_stream = 0
+    deviation_noted = False
     quiet_since = time.monotonic()
     last_log = 0.0
     last_duration_check = float("-inf")
@@ -1002,14 +1066,21 @@ def _capture_until_full(
         live_covered = progress.get("live_covered")
         if isinstance(live_covered, int) and not isinstance(live_covered, bool):
             best_live = max(best_live, live_covered)
-        # 플레이어를 누락 구간으로 되돌린 뒤에는 브라우저가 이미 받은 구간도 다시 받는다.
-        # 그 바이트를 수신으로 세면 정체 판정이 걸리지 않는다. 새로 채워진 범위만 진전으로 본다.
-        signature = (covered, tap_bytes, best_live if seeker.attempts else stream_bytes)
-        if signature != last_signature:
-            last_signature = signature
+        # 진전은 본편 범위가 넓어지는 것으로 본다. 스트림 누적 바이트는 그 수신이 본편일 수 있을 때만 센다.
+        # 플레이어를 되돌린 뒤 이미 받은 구간을 다시 받는 바이트나, 화질이 내려가 더 작은 파일을 받는 바이트를
+        # 세면 본편이 멈춰 있어도 정체 판정이 걸리지 않는다.
+        off_main = progress.get("off_main_stream") is True
+        count_stream = not seeker.attempts and (total <= 0 or progress.get("unplaced_stream") is not False)
+        main = (covered, tap_bytes, best_live)
+        if main != last_main or (count_stream and stream_bytes != last_stream):
             quiet_since = now
+        last_main = main
+        last_stream = stream_bytes
         quiet = now - quiet_since
         direct_busy = direct_state in ("pending", "streaming")
+        deviated = off_main and total > 0 and quiet >= QUALITY_DEVIATION_SECONDS
+        if not off_main:
+            deviation_noted = False
 
         if seeker.attempts and not progress.get("complete") and progress.get("live_complete") is True:
             # 되돌아가 다시 받는 요청은 영상 끝까지 이어진다. 누락 구간을 이미 지나갔으면 끝나기를 기다리지 않는다.
@@ -1038,7 +1109,7 @@ def _capture_until_full(
                     progress = capture.media_progress()
                 c_covered = int(progress.get("covered") or 0)
                 c_total = int(progress.get("total") or 0)
-                if progress.get("complete") or (c_total and c_covered / c_total >= 0.99):
+                if _nearly_complete(progress):
                     log(f"  [재생 캡처] 브라우저 재생 종료 감지: 본편 수신 완료({c_covered}/{c_total} bytes)")
                     capture.stop_reason = "complete"
                     return
@@ -1046,11 +1117,20 @@ def _capture_until_full(
         # 누락 구간 복원. 직접 다운로드가 받는 중이면 그쪽이 채우므로 건드리지 않는다.
         if (total > 0 and not direct_busy and not progress.get("complete")
                 and ((playback_ended and quiet >= 3.0) or quiet >= GAP_RECOVERY_QUIET_SECONDS
-                     or seeker.target_filled(progress))):
+                     or deviated or seeker.target_filled(progress))):
+            if deviated and not deviation_noted:
+                deviation_noted = True
+                log("  [재생 캡처] 본편 수신이 멈추고 더 작은 파일을 받고 있습니다(화질 전환). "
+                    "최고 화질로 되돌려 누락 구간부터 다시 받습니다.")
+                log_event("playback_capture", "quality_deviation", "본편보다 작은 파일을 수신 중",
+                          level="WARNING", covered=covered, total=total, quiet_seconds=round(quiet, 1))
             # 재생 중에는 마지막 갭이 아직 받지 않은 뒷부분이다. 그 앞의 구멍만 직접 요청한다.
+            # 본편 주소가 모두 거절된 뒤에는 요청할 곳이 없으므로 안내도 호출도 하지 않는다.
+            exhausted = getattr(capture, "gap_fill_exhausted", None)
             if (not playback_ended and quiet >= GAP_RECOVERY_QUIET_SECONDS and hasattr(capture, "fill_gaps")
                     and len(progress.get("gaps") or []) > 1
-                    and now - last_gap_fill >= GAP_FILL_INTERVAL_SECONDS):
+                    and now - last_gap_fill >= GAP_FILL_INTERVAL_SECONDS
+                    and not (callable(exhausted) and exhausted() is True)):
                 log("  [재생 캡처] 수신 정체(30초+): 이미 지나간 누락 구간을 직접 요청해 봅니다.")
                 filled = capture.fill_gaps(include_tail=False)
                 last_gap_fill = time.monotonic()
@@ -1058,16 +1138,15 @@ def _capture_until_full(
                     progress = capture.media_progress()
                     c_covered = int(progress.get("covered") or 0)
                     c_total = int(progress.get("total") or 0)
-                    if progress.get("complete") or (c_total and c_covered / c_total >= 0.99):
+                    if _nearly_complete(progress):
                         log(f"  [재생 캡처] 갭 복원 성공: 본편 수신 완료({c_covered}/{c_total} bytes)")
                         capture.stop_reason = "complete"
                         return
             # 직접 요청이 거절(403 등)되면 플레이어를 그 구간으로 되돌려 브라우저가 다시 받게 한다.
             # 되돌려도 정체 시간은 초기화하지 않는다. 구간이 채워지지 않으면 원래대로 90초에 멈춘다.
-            if not progress.get("complete") and seeker.step(page, capture, progress, now, playback_ended):
-                if seeker.attempts == 1:
-                    # 진전 기준이 바뀐 것만으로 정체 시간이 초기화되지 않게 한다.
-                    last_signature = (covered, tap_bytes, best_live)
+            if not progress.get("complete"):
+                seeker.step(page, capture, progress, now, playback_ended,
+                            stalled=quiet >= GAP_RECOVERY_QUIET_SECONDS, off_main=deviated)
 
         reason = streaming_stop_reason(
             quiet=quiet,
@@ -1079,6 +1158,7 @@ def _capture_until_full(
             tap_bytes=tap_bytes,
             stream_bytes=stream_bytes,
             recovery_failed=bool(progress.get("recovery_failed")),
+            paddable=_gaps_paddable(progress),
         )
         if reason == "complete":
             log(f"  [재생 캡처] 본편 전체 수신 {covered}/{total} bytes")
@@ -1097,7 +1177,7 @@ def _capture_until_full(
                 progress = capture.media_progress()
                 c_covered = int(progress.get("covered") or 0)
                 c_total = int(progress.get("total") or 0)
-                if progress.get("complete") or (c_total and c_covered / c_total >= 0.99):
+                if _nearly_complete(progress):
                     log(f"  [재생 캡처] 최종 갭 복원 성공: 본편 수신 완료({c_covered}/{c_total} bytes)")
                     capture.stop_reason = "complete"
                     return
