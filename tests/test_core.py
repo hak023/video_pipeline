@@ -711,11 +711,11 @@ class PlaybackStreamingProgressTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             capture = playback_capture.PlaybackCapture(Path(directory))
             with mock.patch.object(playback_capture, "log_event") as log_event:
-                for index in range(201):
+                for index in range(playback_capture.TRACE_LIMIT + 1):
                     capture._trace("cdp_request", request_id=str(index))
                 capture._trace("cdp_stream_error", request_id="last", error="failed")
                 summary = capture.summary()
-            self.assertEqual(len(summary["capture_trace"]), 200)
+            self.assertEqual(len(summary["capture_trace"]), playback_capture.TRACE_LIMIT)
             self.assertEqual(summary["capture_trace_dropped"], 2)
             self.assertEqual(summary["capture_trace"][0]["request_id"], "2")
             self.assertTrue(any(call.args[:2] == ("playback_capture", "trace_cdp_stream_error")
@@ -1582,16 +1582,22 @@ class StreamingDurationTests(unittest.TestCase):
                 stream_bytes[0] += 10
 
         page.wait_for_timeout.side_effect = wait
+        reload_frame = mock.Mock(return_value=True)
         with mock.patch("time.monotonic", side_effect=lambda: clock[0]), \
                 mock.patch.object(openx_handoff, "log"), mock.patch.object(openx_handoff, "log_event"), \
                 mock.patch.object(openx_handoff, "_lock_highest_quality", return_value=True), \
                 mock.patch.object(openx_handoff, "_log_player_state", return_value=None), \
                 mock.patch.object(openx_handoff, "_player_playback_ended", return_value=True), \
+                mock.patch.object(openx_handoff, "_reload_player_source", return_value=False), \
+                mock.patch.object(openx_handoff, "_reload_player_frame", reload_frame), \
+                mock.patch.object(openx_handoff, "_attach_player_frame"), \
+                mock.patch.object(openx_handoff, "_prime_embed_player"), \
                 mock.patch.object(openx_handoff, "_seek_player_to_gap", seek):
             openx_handoff._capture_until_full(page, capture, max_seconds=3600, max_duration_seconds=0)
+        # 다시 받는 바이트를 수신으로 세지 않는다. 플레이어를 정해진 횟수만 다시 불러오고 끝낸다.
         self.assertEqual(capture.stop_reason, "stalled")
-        self.assertEqual(seek.call_count, 2)
-        self.assertLess(clock[0], 100)
+        self.assertEqual(reload_frame.call_count, openx_handoff.RECOVERY_FRAME_RELOADS)
+        self.assertLess(clock[0], 200)
 
     def _open_stream(self, capture, sid, request_id, url, content_range, body=b""):
         import base64
@@ -1717,42 +1723,79 @@ class StreamingDurationTests(unittest.TestCase):
         self.assertEqual([(call.args[2], call.kwargs["lead_bytes"]) for call in seek.call_args_list],
                          [((100, 200), 0), ((100, 140), 50), ((500, 600), 0)])
 
-    def test_capture_restores_quality_instead_of_waiting_on_smaller_file(self):
+    def _run_quality_drop(self, restored_by: int):
+        """본편이 800 에서 멈추고 낮은 화질 파일만 들어오는 플레이어. restored_by 단계의 복원에서 본편이 돌아온다."""
         import openx_handoff
 
         capture = mock.Mock(media_seen=1, tap_inflight=0, tap_bytes=0, stop_reason="", cache_error="")
         capture.gap_fill_exhausted.return_value = True
         page = mock.Mock()
         clock = [0.0]
-        stream_bytes = [800]
+        state = {"stream": 800, "covered": 800, "restored": False}
         seek_times = []
-        capture.media_progress.side_effect = lambda: {
-            "covered": 800, "total": 1000, "complete": False, "gaps": [(800, 1000)],
-            "live_covered": 800, "live_gaps": [(800, 1000)], "live_complete": False,
-            "off_main_stream": True, "unplaced_stream": False, "stream_bytes": stream_bytes[0],
-        }
+
+        def progress():
+            done = state["covered"] >= 1000
+            gaps = [] if done else [(state["covered"], 1000)]
+            return {"covered": state["covered"], "total": 1000, "complete": done, "gaps": gaps,
+                    "live_covered": state["covered"], "live_gaps": gaps, "live_complete": done,
+                    "off_main_stream": not state["restored"], "unplaced_stream": False,
+                    "stream_bytes": state["stream"]}
+
+        capture.media_progress.side_effect = progress
 
         def wait(ms):
             clock[0] = round(clock[0] + ms / 1000, 3)
-            # 낮은 화질 파일은 계속 들어온다. 본편은 800 에서 멈춰 있다.
-            stream_bytes[0] += 10
+            state["stream"] += 10
+            if state["restored"]:
+                state["covered"] = min(1000, state["covered"] + 10)
+
+        def restore(step):
+            def run(*_args, **_kwargs):
+                state["restored"] = state["restored"] or step == restored_by
+                return True
+            return run
 
         def seek(*_args, **_kwargs):
             seek_times.append(clock[0])
             return True
 
         page.wait_for_timeout.side_effect = wait
+        source = mock.Mock(side_effect=restore(2))
+        frame = mock.Mock(side_effect=restore(3))
         with mock.patch("time.monotonic", side_effect=lambda: clock[0]), \
                 mock.patch.object(openx_handoff, "log"), mock.patch.object(openx_handoff, "log_event"), \
                 mock.patch.object(openx_handoff, "_lock_highest_quality", return_value=True), \
                 mock.patch.object(openx_handoff, "_log_player_state", return_value=None), \
                 mock.patch.object(openx_handoff, "_player_playback_ended", return_value=False), \
+                mock.patch.object(openx_handoff, "_reload_player_source", source), \
+                mock.patch.object(openx_handoff, "_reload_player_frame", frame), \
+                mock.patch.object(openx_handoff, "_attach_player_frame"), \
+                mock.patch.object(openx_handoff, "_prime_embed_player"), \
                 mock.patch.object(openx_handoff, "_seek_player_to_gap", side_effect=seek):
             openx_handoff._capture_until_full(page, capture, max_seconds=7200, max_duration_seconds=0)
-        # 낮은 화질 재생이 끝날 때까지 기다리지 않고 15초 만에 되돌리며, 되돌려지지 않으면 90초에 멈춘다.
-        self.assertEqual(seek_times, [15.0, 35.0])
+        steps = [call.kwargs["step"] for call in capture.note_event.call_args_list
+                 if call.args[0] == "recovery_step"]
+        return capture, clock[0], seek_times, steps, source, frame
+
+    def test_quality_drop_escalates_from_seek_to_source_reload_to_frame_reload(self):
+        import openx_handoff
+
+        # 화질 지정과 재생 목록 다시 싣기로는 돌아오지 않고, 프레임을 다시 불러와야 본편이 돌아오는 플레이어.
+        capture, _clock, seek_times, steps, source, frame = self._run_quality_drop(restored_by=3)
+        # 15초에 화질을 되돌려 옮기고, 20초마다 다음 단계로 간다. 다시 실은 직후에는 바로 누락 구간으로 옮긴다.
+        self.assertEqual(seek_times[:3], [15.0, 35.0, 55.0])
+        self.assertEqual(steps, [2, 3])
+        self.assertEqual((source.call_count, frame.call_count), (1, 1))
+        capture.prepare_player_reload.assert_called_once_with("recovery")
+        self.assertEqual(capture.stop_reason, "complete")
+
+        # 끝내 돌아오지 않으면 프레임을 정해진 횟수만 다시 불러오고, 마지막 시도에서 90초 뒤 멈춘다.
+        capture, clock, _seeks, steps, _source, frame = self._run_quality_drop(restored_by=0)
+        self.assertEqual(steps, [2, 3, 3])
+        self.assertEqual(frame.call_count, openx_handoff.RECOVERY_FRAME_RELOADS)
         self.assertEqual(capture.stop_reason, "stalled")
-        self.assertEqual(clock[0], 90)
+        self.assertEqual(clock, 55 + openx_handoff.RECOVERY_RELOAD_WAIT_SECONDS + 90)
         capture.fill_gaps.assert_called_once_with(final=True)
 
     def test_99_percent_is_not_complete_when_a_gap_is_too_large_to_pad(self):
@@ -1784,6 +1827,153 @@ class StreamingDurationTests(unittest.TestCase):
             progress = capture.media_progress()
             self.assertTrue(progress["complete"])
             self.assertEqual(progress["covered"], 10)
+
+    def test_rejected_direct_request_falls_back_to_range_request_inside_media_frame(self):
+        import base64
+        import urllib.error
+        import playback_capture
+
+        data = bytes(range(256)) * 4
+        with tempfile.TemporaryDirectory() as directory:
+            capture = playback_capture.PlaybackCapture(Path(directory))
+            old = "https://cdn.test/1/a/video.mp4"
+            new = "https://cdn.test/2/b/video.mp4"
+            capture._store(old, 206, "video/mp4", "bytes 0-99/1024", "bytes=0-", data[:100], "media")
+            capture._store(old, 206, "video/mp4", "bytes 200-299/1024", "bytes=200-", data[200:300], "media")
+            requested = []
+
+            def serve(_script, args):
+                url, start, end = args
+                requested.append((url, start, end))
+                return {"status": 206, "content_range": f"bytes {start}-{end}/1024",
+                        "body": base64.b64encode(data[start:end + 1]).decode()}
+
+            def deny(request, timeout=None):
+                raise urllib.error.HTTPError(request.full_url, 403, "Forbidden", {}, None)
+
+            # 이전 주소의 프레임은 플레이어가 다시 불려 사라졌다.
+            capture._media_frames[old] = mock.Mock(evaluate=mock.Mock(side_effect=RuntimeError("frame detached")))
+            capture._media_fragments[old] = "#old"
+            with mock.patch("urllib.request.urlopen", side_effect=deny), mock.patch.object(playback_capture, "log"):
+                self.assertEqual(capture.fill_gaps(include_tail=False), 0)
+                self.assertEqual(capture.fill_gaps(include_tail=False), 0)
+                # 직접 요청도 프레임 요청도 거절된 주소로는 더 요청하지 않는다.
+                self.assertTrue(capture.gap_fill_exhausted())
+                # 새 주소(같은 파일)의 프레임에서는 서비스워커를 거쳐 받을 수 있다. fragment 를 그대로 붙인다.
+                capture._media_frames[new] = mock.Mock(evaluate=mock.Mock(side_effect=serve))
+                capture._media_fragments[new] = "#new"
+                capture._media_totals[new] = 1024
+                self.assertTrue(capture.frame_fetch_usable())
+                self.assertEqual(capture.fill_gaps(include_tail=False, frame_only=True), 1)
+                self.assertEqual(requested, [(new + "#new", 100, 199)])
+                self.assertEqual(capture.fill_gaps(frame_only=True), 1)
+            self.assertEqual(capture.files[-1]["via"], "frame")
+            self.assertEqual(Path(capture.assemble()["path"]).read_bytes(), data)
+
+    def test_pieces_of_previous_run_are_resumed_and_replayed_bytes_are_flagged(self):
+        import base64
+        import playback_capture
+
+        with tempfile.TemporaryDirectory() as directory:
+            first = playback_capture.PlaybackCapture(Path(directory))
+            first._store("https://cdn.test/1/a/video.mp4", 206, "video/mp4", "bytes 0-5/12", "bytes=0-",
+                         b"012345", "media")
+            with mock.patch.object(first, "_fetch_media_direct", return_value=b""):
+                self.assertTrue(first.summary()["partial"])
+
+            second = playback_capture.PlaybackCapture(Path(directory))
+            session = mock.Mock()
+            session.send.return_value = {"bufferedData": ""}
+            with mock.patch.object(second, "attach_frames"), mock.patch.object(playback_capture, "log"):
+                second.install(mock.Mock())
+            second._wire_session(session)
+            sid = id(session)
+            progress = second.media_progress()
+            self.assertEqual((progress["covered"], progress["total"]), (6, 12))
+            with mock.patch.object(second, "_start_direct_media_download"), \
+                    mock.patch.object(second, "_fetch_media_direct", return_value=b""):
+                # 새 실행의 플레이어는 주소를 새로 받아 처음부터 재생한다. 이미 받은 구간이므로 누락 구간으로 옮겨야 한다.
+                self._open_stream(second, sid, "1", "https://cdn.test/2/b/video.mp4", "bytes 0-11/12", b"0123")
+                progress = second.media_progress()
+                self.assertTrue(progress["main_stream_active"])
+                self.assertTrue(progress["replaying_main"])
+                second._on_cdp_data(sid, {"requestId": "1", "data": base64.b64encode(b"456789ab").decode()})
+                second.drain()
+                self.assertFalse(second.media_progress()["replaying_main"])
+                result = second.summary()
+            self.assertTrue(result["complete"])
+            self.assertEqual(result["resumed_files"], 1)
+            self.assertEqual(Path(result["output"]).read_bytes(), b"0123456789ab")
+
+    def test_service_worker_changes_and_shared_stream_cuts_are_recorded(self):
+        import time
+        import playback_capture
+
+        with tempfile.TemporaryDirectory() as first_dir, tempfile.TemporaryDirectory() as second_dir:
+            captures = [playback_capture.PlaybackCapture(Path(first_dir)),
+                        playback_capture.PlaybackCapture(Path(second_dir))]
+            url = "https://cdn.test/1/a/video.mp4"
+            with mock.patch.object(playback_capture, "_STREAM_CUTS", []):
+                for capture in captures:
+                    capture._page = mock.Mock(frames=[mock.Mock(url="https://player.test/?v=1")])
+                    capture._on_cdp_request(1, {"requestId": "1", "type": "Media",
+                                                "request": {"url": url, "headers": {"Range": "bytes=0-"}}})
+                    capture._cdp_meta[(1, "1")].update(status=206, network_data_bytes=500,
+                                                       request_at=time.monotonic() - 60)
+                    # 오래 받던 요청이 취소됐다. 두 캡처가 같은 시각에 끊겼으면 이 탭만의 문제가 아니다.
+                    capture._on_cdp_failed(1, {"requestId": "1", "errorText": "net::ERR_ABORTED", "canceled": True})
+                worker = {"versionId": "7", "scriptURL": "https://player.test/sw.js",
+                          "runningStatus": "running", "status": "activated"}
+                other = dict(worker, versionId="9", scriptURL="https://unrelated.test/sw.js")
+                captures[0]._on_sw_versions({"versions": [worker, other]})
+                captures[0]._on_sw_versions({"versions": [worker]})
+                captures[0]._on_sw_versions({"versions": [dict(worker, runningStatus="stopped")]})
+                with mock.patch.object(captures[0], "_fetch_media_direct", return_value=b""):
+                    result = captures[0].summary()
+            self.assertEqual([cut["shared_with"] for cut in result["metrics"]["stream_cuts"]], [1])
+            # 이 탭의 프레임과 같은 호스트의 워커만, 상태가 바뀔 때만 남긴다.
+            changes = [(entry["running"], entry["status"]) for entry in result["capture_trace"]
+                       if entry["event"] == "sw_version"]
+            self.assertEqual(changes, [("running", "activated"), ("stopped", "activated")])
+
+    def test_service_worker_is_kept_while_another_capture_is_receiving(self):
+        import openx_handoff
+
+        loading = {"loader": True, "jw": None, "videos": [], "notice": ""}
+        ready = {"loader": False, "jw": {"state": "idle", "playlist": 1}, "videos": [], "notice": ""}
+        frame = mock.Mock(url="https://player.test/?v=1")
+        session = mock.Mock()
+        session.send.side_effect = lambda method, params=None: {
+            "Page.getFrameTree": {"frameTree": {"frame": {"id": "player"}}},
+            "Storage.getStorageKeyForFrame": {"storageKey": "https://player.test/^0https://site.test"},
+        }.get(method, {})
+        page = mock.Mock()
+        page.query_selector.return_value.content_frame.return_value = frame
+        page.context.new_cdp_session.return_value = session
+
+        def run():
+            session.send.reset_mock()
+            with mock.patch.object(openx_handoff, "_player_state", return_value=loading), \
+                    mock.patch.object(openx_handoff, "_wait_player_init",
+                                      side_effect=[("loading", loading, 12.0), ("ready", ready, 3.0)]), \
+                    mock.patch.object(openx_handoff, "_player_storage_state", return_value={}), \
+                    mock.patch.object(openx_handoff, "_reload_player_frame", return_value=True), \
+                    mock.patch.object(openx_handoff, "_prime_embed_player"), \
+                    mock.patch.object(openx_handoff, "log"), mock.patch.object(openx_handoff, "log_event"):
+                self.assertEqual(openx_handoff._ensure_player_initialized(page)["status"], "ready")
+            return [call.args[1]["storageTypes"] for call in session.send.call_args_list
+                    if call.args[0] == "Storage.clearDataForStorageKey"]
+
+        # 받고 있는 다른 캡처가 없으면 이전처럼 서비스워커까지 지운다.
+        self.assertEqual(run(), [openx_handoff.PLAYER_RESET_STORAGE_TYPES])
+        # 같은 프로필의 재생 탭은 서비스워커를 함께 쓴다. 지우면 다른 탭이 받던 응답이 함께 끊길 수 있다.
+        receiving = mock.Mock(stream_bytes=1000)
+        openx_handoff._register_capture(receiving)
+        self.addCleanup(openx_handoff._unregister_capture, receiving)
+        self.assertEqual(run(), ["indexeddb,cache_storage,local_storage"])
+        # 다른 캡처의 기록에도 남겨, 그 캡처의 수신 중단 시각과 맞춰 볼 수 있게 한다.
+        receiving.note_event.assert_called_once_with(
+            "shared_player_storage_reset", own=False, ok=True, service_workers_cleared=False, receiving=1)
 
     def test_player_quality_lock_script_and_helper(self):
         import openx_handoff

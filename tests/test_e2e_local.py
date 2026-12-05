@@ -212,6 +212,43 @@ class ServiceWorkerPlaybackTests(unittest.TestCase):
         playback = outcome.get("playback") or {}
         self.assertTrue(playback.get("complete"), outcome)
         self.assertEqual(Path(playback["output"]).read_bytes(), self.real)
+        # 임베드의 서비스워커 상태가 기록된다. 수신 중단 시각과 맞춰 보는 데 쓴다.
+        workers = [entry for entry in playback["capture_trace"] if entry["event"] == "sw_version"]
+        self.assertTrue(any(entry["script"] == "sw.js" for entry in workers), playback["capture_trace"])
+        self.assertTrue(any(worker["script"] == "sw.js" for worker in playback["service_workers"]), playback)
+
+    def test_gap_is_filled_by_range_request_inside_player_frame_when_direct_is_rejected(self):
+        import playback_capture
+
+        page = self.browser.new_page()
+        page.goto(self.article)
+        page.set_content(f"<iframe id='player_frame' src='{self.embed}'></iframe>")
+        frame = self._player_frame(page)
+        frame.wait_for_selector("video", state="attached", timeout=15000)
+        url = frame.evaluate("() => document.querySelector('video').currentSrc").split("#")[0]
+        total = len(self.real)
+        headers = {"content-type": "video/mp4", "content-range": f"bytes 0-{total - 1}/{total}"}
+        capture = playback_capture.PlaybackCapture(self.tmp / "capture")
+        capture.out_dir.mkdir()
+        request = mock.Mock(url=url, resource_type="media", headers={"range": "bytes=0-"}, method="GET", frame=frame)
+        with mock.patch.object(capture, "_start_direct_media_download"), \
+                mock.patch.object(playback_capture, "FRAME_FETCH_CHUNK_BYTES", max(1024, total // 3)), \
+                mock.patch.object(playback_capture, "log"):
+            capture._on_response(mock.Mock(url=url, status=206, request=request, headers=headers))
+            # 재생으로 앞부분만 받고 끊긴 상태. 원본 서버는 직접 요청을 403 으로 거절한다.
+            capture._store(url, 206, "video/mp4", f"bytes 0-999/{total}", "bytes=0-", self.real[:1000], "media")
+            # 직접 요청이 거절되면 같은 호출 안에서 프레임 요청으로 넘어간다.
+            filled = capture.fill_gaps()
+            self.assertGreater(filled, 0)
+            self.assertGreater(len(self.origin_hits), 0)
+            self.assertEqual(capture.frame_fetch_ok, filled)
+            for _ in range(20):
+                if not capture.fill_gaps(frame_only=True):
+                    break
+            result = capture.summary()
+        self.assertEqual(result["gaps"], [], result["capture_trace"])
+        self.assertTrue(result["complete"], result)
+        self.assertEqual(Path(result["output"]).read_bytes(), self.real)
 
     def test_handoff_skips_video_at_configured_duration(self):
         import contextlib

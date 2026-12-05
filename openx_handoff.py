@@ -62,13 +62,32 @@ GAP_FILL_INTERVAL_SECONDS = 20.0
 # 누락 구간으로 플레이어를 옮기는 간격과 전체 횟수.
 # 토큰이 바뀔 때마다 화질이 내려가는 플레이어는 긴 영상에서 여러 번 되돌려야 한다.
 GAP_SEEK_INTERVAL_SECONDS = 20.0
-GAP_SEEK_MAX_ATTEMPTS = 30
+GAP_SEEK_MAX_ATTEMPTS = 60
+# 플레이어가 아직 준비되지 않아 옮기지 못했을 때 다시 시도하는 간격.
+GAP_SEEK_RETRY_SECONDS = 3.0
 # 바이트 위치로 추정한 시각보다 이만큼 앞으로 옮긴다. 구간이 줄지 않으면 다음 값으로 한 번 더 시도하고 그만둔다.
 GAP_SEEK_PREROLL_SECONDS = (1.0, 10.0)
 # 추정이 어긋난 만큼 더 앞으로 옮길 때의 상한.
 GAP_SEEK_MAX_LEAD_SECONDS = 300.0
 # 본편 수신이 이만큼 멈춘 채 더 작은 파일만 받고 있으면 화질이 내려간 것으로 보고 되돌린다.
 QUALITY_DEVIATION_SECONDS = 15.0
+# 본편 수신이 멈춘 뒤의 복원 단계. 화질 지정과 seek(1단계)로 본편이 돌아오지 않으면 이 시간 뒤 다음 단계로 간다.
+# 2단계는 플레이어의 재생 목록을 다시 싣고, 3단계는 플레이어 프레임을 다시 불러온다(주소를 새로 받는다).
+RECOVERY_STEP_SECONDS = 20.0
+# 프레임을 다시 불러온 뒤 본편이 돌아오기를 기다리는 시간.
+RECOVERY_RELOAD_WAIT_SECONDS = 45.0
+# 한 번의 정체에서, 그리고 캡처 전체에서 프레임을 다시 불러오는 횟수.
+RECOVERY_FRAME_RELOADS = 2
+RECOVERY_MAX_FRAME_RELOADS = 20
+# 플레이어가 이미 받은 구간만 이만큼 다시 받고 있으면 누락 구간으로 옮긴다(이어 받기·프레임 재로드 직후).
+REPLAY_SEEK_SECONDS = 5.0
+# 플레이어의 화질 목록·오류 이벤트를 capture_trace 에 남기는 간격.
+PLAYER_PROBE_SECONDS = 10.0
+# 1 보다 크면 재생 속도를 올려 본다(실험용). 수신이 재생 속도에 묶인 플레이어에서만 의미가 있다.
+CAPTURE_PLAYBACK_RATE = 1.0
+# 다른 재생 캡처가 받고 있는 동안에는 플레이어 저장소를 지울 때 서비스워커를 남긴다.
+# 같은 Chrome 프로필의 재생 탭은 서비스워커를 함께 쓰므로, 지우면 다른 탭이 받던 응답이 함께 끊길 수 있다.
+PROTECT_SHARED_SERVICE_WORKER = True
 # 재생 시도 뒤 이 시간 안에 플레이어가 만들어지지 않으면 로더에서 멈춘 것으로 본다.
 PLAYER_INIT_WAIT_SECONDS = 12.0
 # 멈춘 플레이어를 되살릴 때 지우는 저장소. 쿠키는 지우지 않는다.
@@ -178,12 +197,12 @@ _PLAYER_STORAGE_JS = r"""async () => {
     return out;
 }"""
 # CDP 로 지우지 못했을 때만 쓴다. 열려 있는 연결 때문에 삭제가 밀리면 프레임을 다시 불러온 뒤 진행된다.
-_CLEAR_PLAYER_STORAGE_JS = r"""async () => {
+_CLEAR_PLAYER_STORAGE_JS = r"""async (keepWorkers) => {
     const out = { sw: 0, idb: [], caches: 0, local: false, errors: [] };
     const LATE = '__timeout__';
     const timed = (promise, ms) => Promise.race([promise, new Promise(done => setTimeout(() => done(LATE), ms))]);
     const note = (step, e) => out.errors.push(step + ':' + String((e && e.name) || e).slice(0, 60));
-    try {
+    if (!keepWorkers) try {
         const regs = await timed(navigator.serviceWorker.getRegistrations(), 2000);
         if (Array.isArray(regs)) {
             for (const reg of regs) {
@@ -286,6 +305,81 @@ _QUALITY_LOCK_BODY = """
     } catch (e) {}
 """
 _LOCK_QUALITY_JS = "() => {" + _QUALITY_LOCK_BODY + "    return locked;\n}"
+# 플레이어의 오류·화질 이벤트를 모아 두었다가 돌려주고, 지금의 화질 목록·소스·video 상태를 함께 돌려준다.
+# 화질이 왜 내려갔는지(소스가 빠졌는지, 오류로 다음 소스로 넘어갔는지)를 가리기 위한 기록이다. 파일 주소는 이름만 남긴다.
+_PLAYER_PROBE_JS = r"""(rate) => {
+    const out = {jw: false, events: []};
+    try {
+        if (typeof jwplayer !== 'function') return out;
+        const jw = jwplayer();
+        if (!jw || typeof jw.getState !== 'function') return out;
+        out.jw = true;
+        const text = (v) => String(v == null ? '' : v).slice(0, 160);
+        const tail = (u) => String(u || '').split('#')[0].split('?')[0].split('/').pop().slice(0, 80);
+        const log = window.__vpPlayerEvents || (window.__vpPlayerEvents = []);
+        if (typeof jw.on === 'function' && typeof jw.off === 'function') {
+            // setup() 을 다시 하면 리스너가 모두 지워진다. 같은 함수를 떼고 다시 붙여 한 번만 걸리게 한다.
+            const hooks = jw._vpProbeHooks || (jw._vpProbeHooks = {});
+            const names = ['error', 'warning', 'setupError', 'playAttemptFailed', 'playlistItem',
+                           'levels', 'levelsChanged', 'complete'];
+            for (const name of names) {
+                if (!hooks[name]) {
+                    hooks[name] = (e) => {
+                        try {
+                            if (log.length >= 60) log.shift();
+                            const item = {at_ms: Date.now(), name};
+                            if (e && e.code != null) item.code = e.code;
+                            if (e && e.message) item.message = text(e.message);
+                            if (e && e.currentQuality != null) item.quality = e.currentQuality;
+                            if (e && Array.isArray(e.levels)) item.levels = e.levels.length;
+                            if (e && e.index != null) item.index = e.index;
+                            log.push(item);
+                        } catch (err) {}
+                    };
+                }
+                jw.off(name, hooks[name]);
+                jw.on(name, hooks[name]);
+            }
+        }
+        out.events = log.splice(0, log.length);
+        const safe = (key, fn) => { try { out[key] = fn(); } catch (e) { out[key] = 'ERR:' + text((e && e.name) || e); } };
+        safe('state', () => String(jw.getState() || ''));
+        safe('position', () => Math.round(jw.getPosition() || 0));
+        safe('current', () => jw.getCurrentQuality());
+        safe('levels', () => (jw.getQualityLevels() || []).slice(0, 12).map(l => text(l && l.label)));
+        safe('sources', () => {
+            const item = jw.getPlaylistItem() || {};
+            return (item.allSources || item.sources || []).slice(0, 12).map(
+                s => ({label: text(s && s.label), type: text(s && s.type), file: tail(s && s.file)}));
+        });
+        safe('video', () => {
+            const v = document.querySelector('video');
+            return v ? {file: tail(v.currentSrc || v.src), error: v.error ? v.error.code : 0} : null;
+        });
+        if (rate > 0 && rate !== 1) {
+            try {
+                if (typeof jw.setPlaybackRate === 'function' && jw.getPlaybackRate() !== rate) jw.setPlaybackRate(rate);
+            } catch (e) {}
+            document.querySelectorAll('video').forEach(v => { try { if (v.playbackRate !== rate) v.playbackRate = rate; } catch (e) {} });
+        }
+    } catch (e) {}
+    return out;
+}"""
+# 플레이어의 재생 목록을 다시 싣는다. 오류로 빠진 소스가 있으면 목록에 돌아온다. 붙여 둔 리스너는 그대로 남는다.
+_RELOAD_SOURCE_JS = """() => {
+    try {
+        if (typeof jwplayer !== 'function') return false;
+        const jw = jwplayer();
+        if (!jw || typeof jw.load !== 'function' || typeof jw.getPlaylist !== 'function') return false;
+        const list = jw.getPlaylist();
+        if (!Array.isArray(list) || !list.length) return false;
+        jw.load(list);
+        if (typeof jw.play === 'function') jw.play();
+        return true;
+    } catch (e) {
+        return false;
+    }
+}"""
 _PRIME_PLAYER_JS = """() => {
     const sels = ['#overlay', '#playback', '#player-button', '.play-button', '.vjs-big-play-button',
                   'button.play', '.jw-icon-display', '.jw-display-icon-container',
@@ -374,6 +468,48 @@ def _cdp_session(browser, context):
 
 _active_captures: set[str] = set()
 _active_captures_lock = threading.Lock()
+# 이 프로세스에서 진행 중인 재생 캡처. 한 탭에서 일어난 일(저장소 초기화 등)이 다른 탭의 수신을 끊었는지
+# 나중에 맞춰 볼 수 있도록, 그런 일은 모든 캡처의 capture_trace 에 함께 남긴다.
+_LIVE_CAPTURES: dict[int, Any] = {}
+_LIVE_CAPTURES_LOCK = threading.Lock()
+
+
+def _register_capture(capture) -> None:
+    with _LIVE_CAPTURES_LOCK:
+        _LIVE_CAPTURES[id(capture)] = capture
+
+
+def _unregister_capture(capture) -> None:
+    with _LIVE_CAPTURES_LOCK:
+        _LIVE_CAPTURES.pop(id(capture), None)
+
+
+def _receiving_captures(exclude=None) -> list[Any]:
+    """미디어를 받고 있는 다른 재생 캡처."""
+    with _LIVE_CAPTURES_LOCK:
+        captures = list(_LIVE_CAPTURES.values())
+    receiving = []
+    for capture in captures:
+        if capture is exclude:
+            continue
+        received = getattr(capture, "stream_bytes", 0)
+        if isinstance(received, int) and not isinstance(received, bool) and received > 0:
+            receiving.append(capture)
+    return receiving
+
+
+def _broadcast_capture_event(event: str, source=None, **fields) -> None:
+    """진행 중인 모든 캡처의 capture_trace 에 같은 이벤트를 남긴다. own 은 그 일을 일으킨 캡처인지다."""
+    with _LIVE_CAPTURES_LOCK:
+        captures = list(_LIVE_CAPTURES.values())
+    for capture in captures:
+        note = getattr(capture, "note_event", None)
+        if not callable(note):
+            continue
+        try:
+            note(event, own=capture is source, **fields)
+        except Exception:
+            pass
 
 
 @contextmanager
@@ -885,17 +1021,27 @@ class _GapSeeker:
             return False
         return missing_within(self._live_gaps(progress), *self._target) == 0
 
+    def rearm(self) -> None:
+        """플레이어를 다시 싣거나 다시 불러온 뒤에는 이전 시도의 결과가 더 맞지 않는다. 다음 구간부터 새로 센다."""
+        self._futile = 0
+        self._target = None
+        self._last_at = float("-inf")
+        self.given_up = self.attempts >= GAP_SEEK_MAX_ATTEMPTS
+
     def step(self, page, capture, progress: dict, now: float, playback_ended: bool, *,
-             stalled: bool = False, off_main: bool = False) -> bool:
+             stalled: bool = False, off_main: bool = False, replaying: bool = False,
+             force: bool = False) -> bool:
         """누락 구간으로 옮길 때가 됐으면 옮긴다.
 
         stalled 는 수신이 오래 멈췄다는 뜻이고, off_main 은 플레이어가 본편이 아닌 파일을 받고 있다는 뜻이다.
+        replaying 은 플레이어가 이미 받은 구간만 다시 받고 있다는 뜻이다.
+        force 는 플레이어를 다시 실은 직후처럼 간격과 대기 조건을 건너뛰고 바로 옮기라는 뜻이다.
         """
         if self.given_up:
             return False
         gaps = self._live_gaps(progress)
         filled = self.target_filled(progress)
-        if not filled and now - self._last_at < GAP_SEEK_INTERVAL_SECONDS:
+        if not force and not filled and now - self._last_at < GAP_SEEK_INTERVAL_SECONDS:
             return False
         retry = False
         if self._target is not None:
@@ -910,10 +1056,10 @@ class _GapSeeker:
             self._target = None
         total = int(progress.get("total") or 0)
         # 파일 끝까지 비어 있는 마지막 구간은 재생 중이면 브라우저가 곧 받을 뒷부분이라 기다린다.
-        # 옮긴 뒤에도 줄지 않았거나, 옮긴 뒤 수신이 멈췄거나, 다른 파일을 받고 있으면 기다려도 오지 않는다.
+        # 옮긴 뒤에도 줄지 않았거나, 옮긴 뒤 수신이 멈췄거나, 다른 파일이나 이미 받은 구간을 받고 있으면 기다려도 오지 않는다.
         tail_pending = bool(gaps) and total > 0 and gaps[-1][1] >= total
-        if (tail_pending and not playback_ended
-                and not (retry or off_main or (stalled and self.attempts))):
+        if (tail_pending and not playback_ended and not force
+                and not (retry or off_main or replaying or (stalled and self.attempts))):
             return False
         if not gaps:
             return False
@@ -924,17 +1070,110 @@ class _GapSeeker:
                       attempts=self.attempts, gaps=len(gaps))
             return False
         gap = gaps[0]
-        self.attempts += 1
-        self._last_at = now
         lead = self._lead if gap[0] == self._lead_start else 0
         if not _seek_player_to_gap(page, capture, gap, GAP_SEEK_PREROLL_SECONDS[self._futile], lead_bytes=lead):
+            if force or replaying:
+                # 다시 불러온 직후이거나 영상 길이를 아직 모른다. 플레이어가 준비되면 옮길 수 있으므로 곧 다시 시도한다.
+                self._last_at = now - GAP_SEEK_INTERVAL_SECONDS + GAP_SEEK_RETRY_SECONDS
+                return False
+            self.attempts += 1
+            self._last_at = now
             self.given_up = True
             log_event("playback_capture", "gap_seek_unavailable", "플레이어 재생 위치를 옮기지 못함",
                       level="WARNING", gap_start=gap[0], gap_end=gap[1])
             return False
+        self.attempts += 1
+        self._last_at = now
         self._target = gap
         self._missing = gap[1] - gap[0]
         return True
+
+
+class _StreamRecovery:
+    """본편 수신이 멈춘 뒤 플레이어를 되살리는 단계를 관리한다.
+
+    1단계는 화질을 되돌리고 누락 구간으로 옮기는 것이다(_GapSeeker). 그래도 본편이 오지 않으면
+    2단계로 플레이어의 재생 목록을 다시 싣고, 3단계로 플레이어 프레임을 다시 불러온다.
+    프레임을 다시 불러오면 플레이어가 주소를 새로 받는다. 본편이 다시 늘면 처음으로 돌아간다.
+    """
+
+    def __init__(self) -> None:
+        self.stage = 0
+        self.started_at = 0.0
+        self.next_at = 0.0
+        self.reloads = 0
+        self.total_reloads = 0
+        # 플레이어를 다시 실은 뒤 누락 구간으로 옮기는 일이 남아 있다.
+        self.pending_seek = False
+
+    def reset(self) -> None:
+        self.stage = 0
+        self.reloads = 0
+        self.pending_seek = False
+
+    def begin(self, now: float) -> None:
+        if self.stage == 0:
+            self.stage = 1
+            self.started_at = now
+            self.next_at = now + RECOVERY_STEP_SECONDS
+
+    def due(self, now: float) -> int:
+        """지금 올라갈 단계(2 또는 3). 기다릴 때와 더 할 일이 없을 때는 0."""
+        if self.stage == 0 or now < self.next_at:
+            return 0
+        if self.stage == 1:
+            return 2
+        if self.reloads < RECOVERY_FRAME_RELOADS and self.total_reloads < RECOVERY_MAX_FRAME_RELOADS:
+            return 3
+        return 0
+
+    def enter(self, stage: int, now: float, wait: float) -> None:
+        self.stage = stage
+        self.next_at = now + wait
+        if stage == 3:
+            self.reloads += 1
+            self.total_reloads += 1
+
+
+def _reload_player_source(page) -> bool:
+    """플레이어의 재생 목록을 다시 싣는다. 플레이어 프레임에서만 한다."""
+    frame = _player_frame(page)
+    if frame is None:
+        return False
+    try:
+        return frame.evaluate(_RELOAD_SOURCE_JS) is True
+    except Exception:
+        return False
+
+
+def _probe_player(page, capture, last: Any = None, reason: str = "") -> Any:
+    """플레이어의 오류·화질 이벤트와 화질 상태를 capture_trace 에 남긴다.
+
+    상태는 바뀌었을 때와 reason 을 준 때(복원 단계 전후)만 남긴다. 돌려준 값을 다음 호출의 last 로 넘긴다.
+    """
+    note = getattr(capture, "note_event", None)
+    frame = _player_frame(page) if callable(note) else None
+    if frame is None:
+        return last
+    try:
+        probe = frame.evaluate(_PLAYER_PROBE_JS, CAPTURE_PLAYBACK_RATE)
+    except Exception:
+        return last
+    if not isinstance(probe, dict) or probe.get("jw") is not True:
+        return last
+    for event in (probe.get("events") or [])[:20]:
+        if isinstance(event, dict):
+            # message 는 진단 로그의 인자 이름과 겹친다. detail 로 남긴다.
+            note("player_event", detail=event.get("message"),
+                 **{key: event[key] for key in ("name", "at_ms", "code", "quality", "levels", "index") if key in event})
+    video = probe.get("video")
+    signature = (probe.get("current"), probe.get("levels"), probe.get("sources"),
+                 video.get("file") if isinstance(video, dict) else None)
+    if reason or signature != last:
+        note("player_snapshot", reason=reason or "changed", state=probe.get("state"),
+             position=probe.get("position"), current=probe.get("current"), levels=probe.get("levels"),
+             sources=probe.get("sources"), video=video)
+    return signature
 
 
 def _pause_player_for_direct(page, capture, url: str) -> int:
@@ -995,6 +1234,15 @@ def _capture_until_full(
     quality_locked = False
     quality_tries = 0
     seeker = _GapSeeker()
+    recovery = _StreamRecovery()
+    # 본편이 마지막으로 늘어난 시각. 복원 단계가 정체 타이머(quiet_since)를 다시 시작해도 이 값은 그대로다.
+    main_since = time.monotonic()
+    replay_since: float | None = None
+    rescue = False
+    rescue_noted = False
+    last_mid_fill = float("-inf")
+    last_probe = float("-inf")
+    probe_state: Any = None
     best_live = 0
     # 이 탭을 앞으로 가져오면 다른 재생 탭이 백그라운드로 내려가 요청이 멈출 수 있다.
     log("  [재생 캡처] 다른 재생 탭을 멈추지 않도록 이 탭을 앞으로 가져오지 않습니다.")
@@ -1021,6 +1269,9 @@ def _capture_until_full(
                     log(f"  [재생 캡처] 영상 길이 {duration:.1f}초가 상한 {max_duration_seconds:.1f}초 이상이므로 건너뜁니다.")
                     return
         capture.attach_frames(page)
+        if now - last_probe >= PLAYER_PROBE_SECONDS:
+            last_probe = now
+            probe_state = _probe_player(page, capture, probe_state)
         primed = False
         reload = getattr(capture, "reload_untracked_player", None)
         if reload is not None and reload() is True:
@@ -1074,13 +1325,31 @@ def _capture_until_full(
         main = (covered, tap_bytes, best_live)
         if main != last_main or (count_stream and stream_bytes != last_stream):
             quiet_since = now
+        if main != last_main:
+            main_since = now
+            if recovery.stage:
+                note = getattr(capture, "note_event", None)
+                if callable(note):
+                    note("recovery_resumed", step=recovery.stage, seconds=round(now - recovery.started_at, 1))
+                if recovery.stage > 1:
+                    log(f"  [재생 캡처] 본편 수신이 다시 이어집니다({recovery.stage}단계 복원 뒤).")
+                recovery.reset()
         last_main = main
         last_stream = stream_bytes
         quiet = now - quiet_since
+        # 본편이 늘지 않은 시간. 복원 단계가 quiet 를 다시 시작해도 이 값은 이어진다.
+        stuck = now - main_since
         direct_busy = direct_state in ("pending", "streaming")
-        deviated = off_main and total > 0 and quiet >= QUALITY_DEVIATION_SECONDS
+        deviated = off_main and total > 0 and (
+            quiet >= QUALITY_DEVIATION_SECONDS or (recovery.stage > 0 and stuck >= QUALITY_DEVIATION_SECONDS))
         if not off_main:
             deviation_noted = False
+        # 이어 받기나 프레임 재로드 직후에는 플레이어가 이미 받은 앞부분부터 다시 재생한다.
+        if progress.get("replaying_main") is True:
+            replay_since = now if replay_since is None else replay_since
+        else:
+            replay_since = None
+        replay_due = replay_since is not None and now - replay_since >= REPLAY_SEEK_SECONDS
 
         if seeker.attempts and not progress.get("complete") and progress.get("live_complete") is True:
             # 되돌아가 다시 받는 요청은 영상 끝까지 이어진다. 누락 구간을 이미 지나갔으면 끝나기를 기다리지 않는다.
@@ -1114,16 +1383,49 @@ def _capture_until_full(
                     capture.stop_reason = "complete"
                     return
 
+        # 플레이어가 본편을 주지 않을 때는 미디어 프레임 안에서 본편 범위를 직접 요청한다(서비스워커를 거친다).
+        # 플레이어가 본편을 받고 있는 동안에는 같은 구간을 두 번 받지 않도록, 이미 지나간 구멍만 가끔 채운다.
+        rescued = False
+        frame_usable = getattr(capture, "frame_fetch_usable", None)
+        if total > 0 and not direct_busy and not progress.get("complete") and callable(frame_usable):
+            main_active = progress.get("main_stream_active") is True
+            wanted = (deviated or rescue or quiet >= GAP_RECOVERY_QUIET_SECONDS
+                      or (playback_ended and quiet >= 3.0))
+            if wanted and not main_active and frame_usable() is True:
+                filled = capture.fill_gaps(frame_only=True)
+                rescued = rescue = isinstance(filled, int) and not isinstance(filled, bool) and filled > 0
+                if rescued and not rescue_noted:
+                    rescue_noted = True
+                    log("  [재생 캡처] 플레이어가 본편을 받지 않아, 플레이어 프레임 안에서 본편 범위를 직접 요청해 받습니다.")
+            elif (main_active and len(progress.get("live_gaps") or []) > 1
+                  and now - last_mid_fill >= GAP_FILL_INTERVAL_SECONDS and frame_usable() is True):
+                last_mid_fill = now
+                rescued = bool(capture.fill_gaps(include_tail=False, frame_only=True))
+            else:
+                rescue = rescue and not main_active
+            if rescued:
+                progress = capture.media_progress()
+                if _nearly_complete(progress):
+                    log(f"  [재생 캡처] 프레임 요청으로 본편 수신 완료"
+                        f"({int(progress.get('covered') or 0)}/{int(progress.get('total') or 0)} bytes)")
+                    capture.stop_reason = "complete"
+                    return
+
         # 누락 구간 복원. 직접 다운로드가 받는 중이면 그쪽이 채우므로 건드리지 않는다.
-        if (total > 0 and not direct_busy and not progress.get("complete")
+        # 프레임 요청으로 방금 받았으면 본편이 늘고 있으므로 플레이어는 건드리지 않는다.
+        if (total > 0 and not direct_busy and not rescued and not progress.get("complete")
                 and ((playback_ended and quiet >= 3.0) or quiet >= GAP_RECOVERY_QUIET_SECONDS
-                     or deviated or seeker.target_filled(progress))):
+                     or deviated or replay_due or recovery.stage > 0 or seeker.target_filled(progress))):
             if deviated and not deviation_noted:
                 deviation_noted = True
                 log("  [재생 캡처] 본편 수신이 멈추고 더 작은 파일을 받고 있습니다(화질 전환). "
                     "최고 화질로 되돌려 누락 구간부터 다시 받습니다.")
                 log_event("playback_capture", "quality_deviation", "본편보다 작은 파일을 수신 중",
                           level="WARNING", covered=covered, total=total, quiet_seconds=round(quiet, 1))
+                note = getattr(capture, "note_event", None)
+                if callable(note):
+                    note("quality_deviation", covered=covered, total=total)
+                probe_state = _probe_player(page, capture, probe_state, reason="quality_deviation")
             # 재생 중에는 마지막 갭이 아직 받지 않은 뒷부분이다. 그 앞의 구멍만 직접 요청한다.
             # 본편 주소가 모두 거절된 뒤에는 요청할 곳이 없으므로 안내도 호출도 하지 않는다.
             exhausted = getattr(capture, "gap_fill_exhausted", None)
@@ -1142,11 +1444,58 @@ def _capture_until_full(
                         log(f"  [재생 캡처] 갭 복원 성공: 본편 수신 완료({c_covered}/{c_total} bytes)")
                         capture.stop_reason = "complete"
                         return
-            # 직접 요청이 거절(403 등)되면 플레이어를 그 구간으로 되돌려 브라우저가 다시 받게 한다.
-            # 되돌려도 정체 시간은 초기화하지 않는다. 구간이 채워지지 않으면 원래대로 90초에 멈춘다.
+            # 직접 요청이 거절(403 등)되면 플레이어를 그 구간으로 되돌려 브라우저가 다시 받게 한다(1단계).
+            # 그래도 본편이 오지 않으면 재생 목록을 다시 싣고(2단계), 플레이어 프레임을 다시 불러온다(3단계).
+            # 2·3단계는 정체 시간을 다시 센다. 단계를 다 쓰면 원래대로 90초에 멈춘다.
             if not progress.get("complete"):
-                seeker.step(page, capture, progress, now, playback_ended,
-                            stalled=quiet >= GAP_RECOVERY_QUIET_SECONDS, off_main=deviated)
+                # 한 번도 받지 못한 캡처는 되살릴 수신이 없다. 기존대로 90초 뒤 중단한다.
+                if (covered > 0 or best_live > 0) and (deviated or stuck >= GAP_RECOVERY_QUIET_SECONDS):
+                    recovery.begin(now)
+                stage = recovery.due(now)
+                if stage:
+                    note = getattr(capture, "note_event", None)
+                    probe_state = _probe_player(page, capture, probe_state, reason=f"before_stage{stage}")
+                    done = False
+                    if stage == 2:
+                        done = _reload_player_source(page)
+                        if done:
+                            log("  [재생 캡처] 화질을 되돌려도 본편이 오지 않아 플레이어의 재생 목록을 다시 싣습니다.")
+                        # 다시 실을 수 없는 플레이어면 기다리지 않고 다음 바퀴에 프레임을 다시 불러온다.
+                        recovery.enter(2, now, RECOVERY_STEP_SECONDS if done else 0.0)
+                    else:
+                        log("  [재생 캡처] 본편이 돌아오지 않아 플레이어 프레임을 다시 불러옵니다(주소를 새로 받습니다).")
+                        prepare = getattr(capture, "prepare_player_reload", None)
+                        if callable(prepare):
+                            prepare("recovery")
+                        done = _reload_player_frame(page)
+                        if done:
+                            _attach_player_frame(page, capture)
+                            _prime_embed_player(page, popup_watch, capture)
+                            primed = True
+                            quality_locked = False
+                            quality_tries = 0
+                            _broadcast_capture_event("shared_player_reload", source=capture)
+                        recovery.enter(3, time.monotonic(), RECOVERY_RELOAD_WAIT_SECONDS)
+                    if callable(note):
+                        note("recovery_step", step=stage, done=bool(done), stuck_seconds=round(stuck, 1),
+                             off_main=off_main, reloads=recovery.total_reloads)
+                    log_event("playback_capture", "recovery_step", f"본편 수신 복원 {stage}단계",
+                              level="WARNING", step=stage, done=bool(done), stuck_seconds=round(stuck, 1),
+                              off_main=off_main, covered=covered, total=total)
+                    if done:
+                        quiet_since = time.monotonic()
+                        quiet = 0.0
+                        seeker.rearm()
+                        recovery.pending_seek = True
+                if recovery.pending_seek:
+                    # 다시 실은 플레이어는 처음부터 재생한다. 준비되는 대로 누락 구간으로 옮긴다.
+                    if seeker.given_up or seeker.step(page, capture, progress, time.monotonic(), playback_ended,
+                                                      force=True):
+                        recovery.pending_seek = False
+                else:
+                    seeker.step(page, capture, progress, now, playback_ended,
+                                stalled=quiet >= GAP_RECOVERY_QUIET_SECONDS, off_main=deviated,
+                                replaying=replay_due)
 
         reason = streaming_stop_reason(
             quiet=quiet,
@@ -1187,6 +1536,7 @@ def _capture_until_full(
                 f"  [재생 캡처] 중단 사유: {reason}. 받은 본문 {covered}/{total or expected} bytes, "
                 f"스트림 수신 {stream_bytes} bytes, 미디어 응답 {media_seen}건, 오류 {errors}"
             )
+            _probe_player(page, capture, probe_state, reason=f"stop:{reason}")
             stopped = _log_player_state(page, "player_state_at_stop", f"중단 시점 플레이어 상태: {reason}",
                                         level="WARNING", storage=True, reason=reason)
             if stopped is not None:
@@ -1422,13 +1772,17 @@ def _find_frame_id(node, url: str) -> str:
     return ""
 
 
-def _reset_player_storage(page) -> dict[str, Any]:
+def _reset_player_storage(page, keep_service_workers: bool = False) -> dict[str, Any]:
     """플레이어 프레임의 저장소(임베드 origin + 글 페이지 site 조합)만 지운다.
 
     남아 있는 서비스워커·IndexedDB 상태 때문에 플레이어가 로더에서 멈추는 경우를 위한 것이다.
     쿠키와 다른 사이트의 저장소는 건드리지 않는다. 저장소 키가 플레이어 origin 이 아니면 지우지 않는다.
+    keep_service_workers 이면 서비스워커 등록은 남긴다. 같은 저장소를 쓰는 다른 재생 탭이 그 워커로 받고 있을 때 쓴다.
     """
-    result: dict[str, Any] = {"ok": False, "method": "", "storage_key": "", "errors": []}
+    types = ",".join(kind for kind in PLAYER_RESET_STORAGE_TYPES.split(",")
+                     if not (keep_service_workers and kind == "service_workers"))
+    result: dict[str, Any] = {"ok": False, "method": "", "storage_key": "", "errors": [],
+                              "service_workers_kept": bool(keep_service_workers)}
 
     def note(step: str, exc: Exception) -> None:
         if len(result["errors"]) < 8:
@@ -1480,7 +1834,7 @@ def _reset_player_storage(page) -> dict[str, Any]:
                 continue
             try:
                 session.send("Storage.clearDataForStorageKey",
-                             {"storageKey": key, "storageTypes": PLAYER_RESET_STORAGE_TYPES})
+                             {"storageKey": key, "storageTypes": types})
             except Exception as exc:
                 note("clear", exc)
                 continue
@@ -1494,7 +1848,7 @@ def _reset_player_storage(page) -> dict[str, Any]:
                 pass
     if not result["ok"]:
         try:
-            cleared = frame.evaluate(_CLEAR_PLAYER_STORAGE_JS)
+            cleared = frame.evaluate(_CLEAR_PLAYER_STORAGE_JS, bool(keep_service_workers))
         except Exception as exc:
             note("js_clear", exc)
         else:
@@ -1547,11 +1901,18 @@ def _ensure_player_initialized(page, capture=None, popup_watch: _AdPopupWatch | 
 
     info["status"] = "stuck"
     storage = _player_storage_state(page)
+    # 다른 재생 탭이 받고 있으면 서비스워커는 남긴다. 같은 워커가 그 탭의 미디어 응답을 내주고 있다.
+    receiving = len(_receiving_captures(exclude=capture))
+    keep_workers = PROTECT_SHARED_SERVICE_WORKER and receiving > 0
     log(f"  [플레이어] {waited:.0f}초가 지나도 로더에서 멈춰 있습니다 ({_state_brief(state or {})}). "
-        "플레이어 저장소(서비스워커·IndexedDB)를 지우고 다시 불러옵니다.")
+        + (f"다른 재생 캡처 {receiving}개가 받는 중이라 서비스워커는 남기고 나머지 플레이어 저장소(IndexedDB 등)만 지운 뒤 다시 불러옵니다."
+           if keep_workers else "플레이어 저장소(서비스워커·IndexedDB)를 지우고 다시 불러옵니다."))
     log_event("playback_capture", "player_init_stuck", f"플레이어가 로더에서 멈춤 ({_state_brief(state or {})})",
               level="WARNING", waited=round(waited, 1), player=state, storage=storage)
-    reset = _reset_player_storage(page)
+    reset = _reset_player_storage(page, keep_service_workers=keep_workers)
+    # 저장소는 재생 탭들이 함께 쓴다. 이 초기화가 다른 탭의 수신을 끊었는지 맞춰 볼 수 있게 모든 캡처에 남긴다.
+    _broadcast_capture_event("shared_player_storage_reset", source=capture, ok=bool(reset.get("ok")),
+                             service_workers_cleared=not keep_workers, receiving=receiving)
     try:
         # 서비스워커 삭제가 끝나기 전에 다시 열면 탐색이 오류 페이지로 끝날 수 있다.
         page.wait_for_timeout(500)
@@ -1665,6 +2026,7 @@ def open_download_handoff(
                         if capture_dir and ENABLE_STREAMING_FALLBACK:
                             capture = PlaybackCapture(Path(capture_dir))
                             capture.install(wrapper, cdp_url=cdp_url)
+                            _register_capture(capture)
                             log(f"  [재생 캡처] 버튼 확인 전에 패킷 기록을 시작합니다: {capture.out_dir}")
                             tap_status = getattr(capture, "tap_status", "")
                             tap_error = getattr(capture, "tap_error", "")
@@ -1675,6 +2037,8 @@ def open_download_handoff(
                         embed_host = _open_embed_frame(wrapper, embed_url, article_url)
                         log_event("playback_capture", "embed_opened", f"임베드를 {embed_host} 위에 열었음",
                                   page_url=embed_url, embed_host=embed_host)
+                        # 새 재생 탭이 열리면 함께 쓰는 서비스워커가 갱신될 수 있다. 다른 캡처의 중단 시각과 맞춰 볼 수 있게 남긴다.
+                        _broadcast_capture_event("shared_embed_opened", source=capture)
                         if capture is not None:
                             _attach_player_frame(wrapper, capture)
                         if minimize_window and session is not None:
@@ -1826,6 +2190,7 @@ def open_download_handoff(
                 }
             finally:
                 if capture is not None:
+                    _unregister_capture(capture)
                     try:
                         capture.uninstall(wrapper)
                         if not keep_capture:

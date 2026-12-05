@@ -50,6 +50,24 @@ GAP_FILL_REJECTED_STATUS = (401, 403, 404, 410)
 # 요청이나 본문 수신이 이 시간 안에 있었던 요청만 지금 받는 중으로 본다.
 # 끝났다는 이벤트 없이 사라진 요청(프레임 재로드 등)을 수신 중으로 세지 않기 위해서다.
 STREAM_ACTIVE_SECONDS = 30.0
+# 누락 구간을 미디어 프레임 안에서 받을 때 한 번에 요청하는 크기와, 한 번 호출에 쓰는 시간.
+# 프레임 안의 요청은 플레이어와 같은 서비스워커를 거치므로, 파이썬 직접 요청이 거절되는 서버에서도 받을 수 있다.
+FRAME_FETCH_CHUNK_BYTES = 2 * 1024 * 1024
+FRAME_FILL_SECONDS = 6.0
+# 같은 주소의 프레임 요청이 이 횟수만큼 실패하면 그 주소로는 더 요청하지 않는다.
+FRAME_FETCH_URL_ATTEMPTS = 2
+# 한 호스트에서 서로 다른 주소가 이만큼 직접 요청을 거절하면, 그 호스트에는 직접 요청을 더 보내지 않는다.
+DIRECT_REJECTED_URLS_PER_HOST = 2
+# capture_trace 에 남기는 최근 이벤트 수.
+TRACE_LIMIT = 400
+# 이 시간 넘게 받던 요청이 취소되면 수신 중단(stream_cut)으로 기록한다. 화질 전환이나 seek 로 곧바로 취소되는 요청과 구분한다.
+STREAM_CUT_MIN_SECONDS = 30.0
+# 이 시간 안에 다른 캡처의 수신도 끊겼으면 같은 원인으로 본다.
+SHARED_CUT_WINDOW_SECONDS = 5.0
+SW_TRACE_LIMIT = 60
+# 모든 캡처의 수신 중단 시각 (벽시계, 캡처 id). 같은 시각에 함께 끊겼는지 비교하는 데만 쓴다.
+_STREAM_CUTS: list[tuple[float, int]] = []
+_STREAM_CUTS_LOCK = threading.Lock()
 # 네트워크 이벤트의 URL에는 fragment가 없다. 서비스워커가 fragment로 영상을 구분하면 그대로 돌려줘야 한다.
 _MEDIA_FRAGMENT_JS = """(url) => {
     for (const el of document.querySelectorAll('video, audio, source')) {
@@ -411,6 +429,24 @@ class PlaybackCapture:
         self._direct_fetch_status = 0
         # 영상별로 이미 조각으로 저장한 구간. 같은 바이트를 다시 받아도 파일을 또 만들지 않는다.
         self._stored_spans: dict[str, list[tuple[int, int]]] = {}
+        # 주소별 fragment 와 전체 크기. 요청이 끝난 뒤에도 그 주소로 범위를 다시 요청할 때 쓴다.
+        self._media_fragments: dict[str, str] = {}
+        self._media_totals: dict[str, int] = {}
+        # 미디어 프레임 안에서 보낸 범위 요청의 주소별 실패 횟수와, 성공한 요청 수·바이트.
+        self._frame_fetch_failures: dict[str, int] = {}
+        self.frame_fetch_ok = 0
+        self.frame_fetch_bytes = 0
+        # 직접 요청을 거절(403 등)한 주소를 호스트별로 모은다.
+        self._direct_rejected: dict[str, set[str]] = {}
+        # 서비스워커 버전·등록의 마지막 상태. 바뀔 때만 기록한다.
+        self._sw_state: dict[str, dict[str, str]] = {}
+        self._sw_registrations: dict[str, bool] = {}
+        self._sw_traces = 0
+        # 오래 받던 요청이 취소된 시각(벽시계).
+        self._stream_cuts: list[float] = []
+        self.event_counts: dict[str, int] = {}
+        # 이전 실행이 남긴 조각 중 이어 쓰는 수.
+        self.resumed_files = 0
         self.expected_total = 0
         self.capture_errors: list[str] = []
         self._pending_frames: list[Any] = []
@@ -422,6 +458,7 @@ class PlaybackCapture:
         self.out_dir.mkdir(parents=True, exist_ok=True)
         self._page = page
         self._cdp_url = cdp_url or ""
+        self._load_previous()
         # 라우트, Fetch interception, 캐시 우회는 설치하거나 변경하지 않는다.
         try:
             page.on("frameattached", self._on_frame_attached)
@@ -451,6 +488,69 @@ class PlaybackCapture:
             capture_mode=self.capture_mode,
             cdp_sessions=self.cdp_sessions,
         )
+
+    def _load_previous(self) -> None:
+        """이전 실행이 같은 폴더에 남긴 조각을 이어 쓴다.
+
+        목록(playback_capture.json)에 있고, 파일이 그대로 있으며, 크기가 Content-Range 와 맞는 조각만 받는다.
+        같은 파일인지는 기존 규칙(파일명과 전체 크기)으로 본다. 직접 다운로드 파일은 새 실행이 덮어쓰므로 뺀다.
+        """
+        if self.files:
+            return
+        try:
+            previous = json.loads((self.out_dir / "playback_capture.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return
+        if not isinstance(previous, dict) or previous.get("complete"):
+            return
+        loaded = 0
+        for item in previous.get("files") or []:
+            if not isinstance(item, dict) or item.get("via") == "direct_stream" or item.get("status") != 206:
+                continue
+            url = str(item.get("url") or "")
+            content_range = str(item.get("content_range") or "")
+            parsed = parse_byte_range(content_range)
+            name = Path(str(item.get("path") or "")).name
+            if not url or parsed is None or not parsed[2] or not name:
+                continue
+            # 폴더가 옮겨졌을 수 있다. 이름만 쓰고 이 폴더 안에서 찾는다.
+            path = self.out_dir / name
+            try:
+                size = path.stat().st_size
+            except OSError:
+                continue
+            if size <= 0 or size != parsed[1] - parsed[0]:
+                continue
+            ctype = str(item.get("content_type") or "video/mp4")
+            if not should_save_media(url, 206, ctype, b"x", "media"):
+                continue
+            span_key = media_group_key(url, parsed[2])
+            stored = self._stored_spans.get(span_key, [])
+            if any(start <= parsed[0] and parsed[1] <= end for start, end in stored):
+                continue
+            merged: list[tuple[int, int]] = []
+            for start, end in sorted([*stored, (parsed[0], parsed[1])]):
+                if merged and start <= merged[-1][1]:
+                    merged[-1] = (merged[-1][0], max(merged[-1][1], end))
+                else:
+                    merged.append((start, end))
+            self._stored_spans[span_key] = merged
+            request_range = str(item.get("request_range") or "")
+            self._seen.add(f"{url}|{request_range}|{content_range}|{size}")
+            self.files.append({
+                "url": url, "status": 206, "content_type": ctype, "content_range": content_range,
+                "request_range": request_range, "path": str(path), "size": size,
+                "truncated": bool(item.get("truncated")), "resumed": True,
+            })
+            self.expected_total = max(self.expected_total, parsed[2])
+            loaded += 1
+        if not loaded:
+            return
+        self.resumed_files = loaded
+        progress = self.media_progress()
+        self._trace("resume_loaded", files=loaded, covered=progress.get("covered"), total=progress.get("total"))
+        log(f"  [재생 캡처] 이전 실행의 조각 {loaded}개를 이어 씁니다 "
+            f"(본편 {progress.get('covered') or 0}/{progress.get('total') or 0} bytes).")
 
     def _start_tap(self, page) -> None:
         """페이지 세션이 못 읽는 교차 출처 미디어를 이 탭에서만 받는다."""
@@ -791,6 +891,7 @@ class PlaybackCapture:
                     "file_count": 0, "url": "", "group_key": "", "gaps": [], "urls": [],
                     "live_covered": 0, "live_gaps": [], "live_complete": False,
                     "off_main_stream": False, "unplaced_stream": unplaced,
+                    "main_stream_active": False, "replaying_main": False,
                     "aborted_gaps": list(self._aborted_gaps), **extra}
         def rank(group: dict[str, Any]) -> tuple[int, int]:
             return int(group["total"] or 0), int(group["size"] or 0)
@@ -820,6 +921,7 @@ class PlaybackCapture:
         live_covered, _ = range_coverage(live_spans, total or None)
         live_gaps = find_gaps(live_spans, total or None)
         off_main, unplaced = self._other_streams(group["urls"], main_stem, total)
+        main_active, replaying = self._main_stream_state(group["urls"], main_stem, total, gaps)
         return {
             "complete": complete,
             "covered": covered,
@@ -838,9 +940,42 @@ class PlaybackCapture:
             "off_main_stream": off_main,
             # 본편인지 아직 알 수 없는 수신이 있다. 더 큰 파일이거나 위치·크기를 모르는 요청이다.
             "unplaced_stream": unplaced,
+            # 본편을 받는 요청이 살아 있다. 살아 있는 동안에는 같은 구간을 따로 요청하지 않는다.
+            "main_stream_active": main_active,
+            # 그 요청이 이미 저장한 구간만 다시 받고 있다(이어 받기·플레이어 재로드 직후). 누락 구간으로 옮겨야 한다.
+            "replaying_main": replaying,
             "aborted_gaps": list(self._aborted_gaps),
             **extra,
         }
+
+    def _main_stream_state(self, urls: set[str], stem: str, total: int,
+                           gaps: list[tuple[int, int]]) -> tuple[bool, bool]:
+        """(본편을 받는 요청이 살아 있는지, 그 요청이 이미 저장한 구간만 다시 받고 있는지)."""
+        now = time.monotonic()
+        active = fresh = replayed = False
+        for key, slot in list(self._cdp_meta.items()):
+            seen = slot.get("data_at") or slot.get("request_at")
+            if seen is None or now - seen > STREAM_ACTIVE_SECONDS:
+                continue
+            if int(slot.get("status") or 0) not in (200, 206):
+                continue
+            url = str(slot.get("url") or "")
+            if not (url in urls or (total and self._slot_total(slot) == total and media_stem(url) == stem)):
+                continue
+            active = True
+            path = self._chunk_paths.get(key)
+            try:
+                size = path.stat().st_size if path is not None else 0
+            except OSError:
+                size = 0
+            piece = self._stream_piece(slot, size) if size else None
+            if piece is None:
+                continue
+            if missing_within(gaps, piece[0], piece[1]) > 0:
+                fresh = True
+            else:
+                replayed = True
+        return active, replayed and not fresh
 
     @staticmethod
     def _slot_total(slot: dict[str, Any]) -> int:
@@ -889,21 +1024,95 @@ class PlaybackCapture:
         # 가장 최근 주소부터 쓴다. 토큰이 바뀐 옛 주소를 전부 돌면 실패 한 번에 요청이 주소 수만큼 늘어난다.
         candidates: list[str] = []
         for url in [str(progress.get("url") or ""), *(progress.get("urls") or [])]:
-            if url and url not in candidates and self._gap_fill_failures.get(url, 0) < GAP_FILL_URL_ATTEMPTS:
+            if (url and url not in candidates and self._gap_fill_failures.get(url, 0) < GAP_FILL_URL_ATTEMPTS
+                    and not self._direct_refused(url)):
                 candidates.append(url)
         return candidates[:2]
 
+    def _note_direct_rejected(self, url: str) -> None:
+        host = urlsplit(url).netloc.lower()
+        if host:
+            self._direct_rejected.setdefault(host, set()).add(url)
+
+    def _direct_refused(self, url: str) -> bool:
+        """이 주소로 직접 요청을 보내도 거절될 것이 분명한지.
+
+        같은 호스트의 서로 다른 주소가 거듭 거절했으면 토큰이 아니라 요청 경로 자체를 막는 서버다.
+        """
+        rejected = self._direct_rejected.get(urlsplit(url).netloc.lower()) or set()
+        return url in rejected or len(rejected) >= DIRECT_REJECTED_URLS_PER_HOST
+
+    def _frame_fetch_urls(self, progress: dict[str, Any]) -> list[str]:
+        """미디어 프레임 안에서 본편 범위를 요청할 주소. 가장 최근에 응답을 본 주소부터 쓴다."""
+        total = int(progress.get("total") or 0)
+        main = str(progress.get("url") or "")
+        if not total or not main:
+            return []
+        stem = media_stem(main)
+        known = {main, *(progress.get("urls") or [])}
+        urls: list[str] = []
+        for url in reversed(list(self._media_frames)):
+            if self._frame_fetch_failures.get(url, 0) >= FRAME_FETCH_URL_ATTEMPTS:
+                continue
+            if url in known or (self._media_totals.get(url) == total and media_stem(url) == stem):
+                urls.append(url)
+        return urls[:2]
+
+    def frame_fetch_usable(self) -> bool:
+        """본편 범위를 미디어 프레임 안에서 요청해 볼 주소가 남아 있는지."""
+        return bool(self._frame_fetch_urls(self.media_progress()))
+
+    def _fetch_range_in_frame(self, url: str, start: int, end: int, total: int) -> bytes:
+        """미디어 응답을 받은 프레임 안에서 [start, end) 범위를 요청한다. 실패하면 빈 바이트를 돌려준다."""
+        frame = self._media_frames.get(url)
+        if frame is None:
+            return b""
+        started = time.monotonic()
+        fragment = self._media_fragments.get(url)
+        try:
+            if fragment is None:
+                # 요청 시작을 보지 못한 주소다. 플레이어 DOM 에서 fragment 를 찾는다.
+                found = frame.evaluate(_MEDIA_FRAGMENT_JS, url)
+                fragment = found if isinstance(found, str) and found.startswith("#") else ""
+                self._media_fragments[url] = fragment
+            response = frame.evaluate(_BROWSER_RANGE_FETCH_JS, [url + fragment, start, end - 1])
+            if not isinstance(response, dict) or response.get("status") != 206:
+                raise ValueError("invalid browser Range response")
+            parsed = parse_byte_range(str(response.get("content_range") or ""))
+            body = base64.b64decode(response.get("body") or "", validate=True)
+            if (parsed is None or parsed[:2] != (start, end) or (parsed[2] is not None and parsed[2] != total)
+                    or len(body) != end - start):
+                raise ValueError("browser Range response does not match the requested bytes")
+        except Exception as exc:
+            failures = self._frame_fetch_failures.get(url, 0) + 1
+            self._frame_fetch_failures[url] = failures
+            self._trace("frame_fetch_error", url=mask_url(url), request_range=f"bytes={start}-{end - 1}",
+                        error_type=type(exc).__name__, error=mask_text(str(exc))[:300],
+                        has_fragment=bool(fragment), failures=failures,
+                        elapsed_ms=int((time.monotonic() - started) * 1000))
+            return b""
+        self._frame_fetch_failures.pop(url, None)
+        self.frame_fetch_ok += 1
+        self.frame_fetch_bytes += len(body)
+        if self.frame_fetch_ok <= 3 or self.frame_fetch_ok % 50 == 0:
+            self._trace("frame_fetch_chunk", url=mask_url(url), start=start, end=end, count=self.frame_fetch_ok,
+                        elapsed_ms=int((time.monotonic() - started) * 1000))
+        return body
+
     def gap_fill_exhausted(self) -> bool:
-        """본편 주소가 모두 직접 요청을 거절해 fill_gaps 가 더 할 일이 없는지."""
+        """본편 주소가 모두 요청을 거절해 fill_gaps 가 더 할 일이 없는지."""
         progress = self.media_progress()
-        return bool(progress.get("url")) and not self._gap_fill_urls(progress)
+        return (bool(progress.get("url")) and not self._gap_fill_urls(progress)
+                and not self._frame_fetch_urls(progress))
 
     def fill_gaps(self, max_bytes: int = 50 * 1024 * 1024, *, include_tail: bool = True,
-                  final: bool = False) -> int:
-        """가장 유력한 본편 그룹에 누락된 구간이 있으면 직접 Range 요청으로 채운다.
+                  final: bool = False, frame_only: bool = False) -> int:
+        """가장 유력한 본편 그룹에 누락된 구간이 있으면 Range 요청으로 채운다.
 
+        파이썬 직접 요청을 먼저 쓰고, 거절되면 미디어 프레임 안에서 요청한다(서비스워커를 거친다).
         include_tail=False 이면 마지막 갭은 건드리지 않는다. 재생 중에는 브라우저가 아직 받지 않은 뒷부분이다.
         final=True 이면 이번 한 번으로 전부 채울 수 있을 때만 요청한다. 캡처가 끝난 뒤에는 다음 기회가 없다.
+        frame_only=True 이면 프레임 요청만 쓰고, 플레이어가 지금 받고 있는 구간은 건너뛴다.
         요청이 실패하면 그 자리에서 멈추고, 거절된 주소로는 다시 요청하지 않는다.
         """
         if self.direct_state() in ("pending", "streaming"):
@@ -913,7 +1122,8 @@ class PlaybackCapture:
         url = str(progress.get("url") or "")
         if not total or not url or progress.get("complete"):
             return 0
-        gaps = [(start, end) for start, end in progress.get("gaps") or [] if end > start]
+        gaps = [(start, end) for start, end in progress.get("live_gaps" if frame_only else "gaps") or []
+                if end > start]
         if not include_tail:
             gaps = gaps[:-1]
         if not gaps:
@@ -921,44 +1131,65 @@ class PlaybackCapture:
         if final and sum(end - start for start, end in gaps) > max_bytes:
             return 0
 
-        candidate_urls = self._gap_fill_urls(progress)
-        if not candidate_urls:
+        candidate_urls = [] if frame_only else self._gap_fill_urls(progress)
+        frame_urls = self._frame_fetch_urls(progress)
+        if not candidate_urls and not frame_urls:
             return 0
 
         filled = 0
         total_filled = 0
+        # 프레임 요청은 재생 탭의 렌더러에서 돈다. 한 번에 오래 붙잡지 않고 다음 호출에서 이어 받는다.
+        frame_deadline = time.monotonic() + FRAME_FILL_SECONDS
+        frame_used = False
         for start, end in gaps:
             sub_start = start
             while sub_start < end:
                 if total_filled >= max_bytes:
                     return filled
-                sub_end = min(sub_start + GAP_FILL_CHUNK_BYTES, end)
-                sub_len = sub_end - sub_start
-                content_range = f"bytes {sub_start}-{sub_end - 1}/{total}"
-
+                sub_end = sub_start
                 body = b""
                 success_url = ""
-                for try_url in list(candidate_urls):
-                    body = self._fetch_media_direct(try_url, content_range)
-                    if body and len(body) == sub_len:
-                        success_url = try_url
-                        break
-                    rejected = self._direct_fetch_status in GAP_FILL_REJECTED_STATUS
-                    failures = GAP_FILL_URL_ATTEMPTS if rejected else self._gap_fill_failures.get(try_url, 0) + 1
-                    self._gap_fill_failures[try_url] = failures
-                    if failures >= GAP_FILL_URL_ATTEMPTS:
-                        candidate_urls.remove(try_url)
+                via = ""
+                if candidate_urls:
+                    sub_end = min(sub_start + GAP_FILL_CHUNK_BYTES, end)
+                    content_range = f"bytes {sub_start}-{sub_end - 1}/{total}"
+                    for try_url in list(candidate_urls):
+                        body = self._fetch_media_direct(try_url, content_range)
+                        if body and len(body) == sub_end - sub_start:
+                            success_url = try_url
+                            break
+                        rejected = self._direct_fetch_status in GAP_FILL_REJECTED_STATUS
+                        failures = GAP_FILL_URL_ATTEMPTS if rejected else self._gap_fill_failures.get(try_url, 0) + 1
+                        self._gap_fill_failures[try_url] = failures
+                        if failures >= GAP_FILL_URL_ATTEMPTS:
+                            candidate_urls.remove(try_url)
+                if not success_url and frame_urls:
+                    if frame_used and time.monotonic() >= frame_deadline:
+                        return filled
+                    frame_used = True
+                    sub_end = min(sub_start + FRAME_FETCH_CHUNK_BYTES, end)
+                    for try_url in list(frame_urls):
+                        body = self._fetch_range_in_frame(try_url, sub_start, sub_end, total)
+                        if body:
+                            success_url = try_url
+                            via = "frame"
+                            break
+                        if self._frame_fetch_failures.get(try_url, 0) >= FRAME_FETCH_URL_ATTEMPTS:
+                            frame_urls.remove(try_url)
 
                 if not success_url:
                     self._trace("gap_fill_stopped", start=sub_start, end=sub_end, filled=filled,
-                                status=self._direct_fetch_status, urls_left=len(candidate_urls))
-                    if not candidate_urls:
+                                status=self._direct_fetch_status, urls_left=len(candidate_urls),
+                                frame_urls_left=len(frame_urls))
+                    if not candidate_urls and not frame_urls and not frame_only:
                         log("  [재생 패킷 복원] 직접 요청이 거절되어 누락 구간 직접 수신을 그만둡니다.")
                     return filled
-                self._store(success_url, 206, "video/mp4", content_range, f"bytes={sub_start}-{sub_end - 1}", body, "media")
+                self._store(success_url, 206, "video/mp4", f"bytes {sub_start}-{sub_end - 1}/{total}",
+                            f"bytes={sub_start}-{sub_end - 1}", body, "media", via=via)
                 filled += 1
                 total_filled += len(body)
-                log(f"  [재생 패킷 복원] 누락 구간({sub_start}-{sub_end - 1}, {sub_len} bytes) 직접 수신 완료")
+                if not via:
+                    log(f"  [재생 패킷 복원] 누락 구간({sub_start}-{sub_end - 1}, {sub_end - sub_start} bytes) 직접 수신 완료")
                 sub_start = sub_end
 
         return filled
@@ -1049,6 +1280,28 @@ class PlaybackCapture:
 
     def observed_media_urls(self) -> list[str]:
         return list(self._media_frames)
+
+    def prepare_player_reload(self, reason: str = "") -> None:
+        """플레이어 프레임을 다시 불러오기 직전에 부른다.
+
+        이전 문서의 요청은 끝났다는 이벤트 없이 사라질 수 있다. 받아 둔 바이트를 먼저 조각으로 남기고,
+        이전 문서에 묶여 있던 대기 작업은 버린다.
+        """
+        self.checkpoint_streams()
+        self._untracked_media.clear()
+        self._uncaptured.clear()
+        self._stream_deferred.clear()
+        self._browser_fallback_queue.clear()
+        self._browser_fallback_failed = False
+        self.note_event("player_frame_reload", reason=reason)
+
+    def note_event(self, event: str, **fields: Any) -> None:
+        """캡처 밖(재생 제어 쪽)에서 일어난 일을 capture_trace 에 남긴다. 다른 작업의 스레드에서도 부른다."""
+        with self._trace_lock:
+            self.event_counts[event] = self.event_counts.get(event, 0) + 1
+        # 진단 로그의 인자 이름과 겹치는 키는 그대로 넘기면 호출이 실패한다.
+        reserved = ("stage", "event", "message", "level", "capture_dir")
+        self._trace(event, **{f"{key}_" if key in reserved else key: value for key, value in fields.items()})
 
     def media_frame(self, url: str):
         return self._media_frames.get(url)
@@ -1164,6 +1417,26 @@ class PlaybackCapture:
         with self._trace_lock:
             capture_trace = list(self._capture_trace)
             trace_count = self._trace_count
+            event_counts = dict(self.event_counts)
+        gaps = [[start, end] for start, end in progress.get("gaps") or []]
+        total = int(progress["total"] or 0)
+        main_stem = media_stem(str(progress.get("url") or ""))
+        # 이번 실행에서 재생으로 받아 본편에 들어간 바이트. 나머지 스트림 수신은 낮은 화질이거나 다시 받은 구간이다.
+        main_stream_bytes = 0
+        for item in self.files:
+            parsed = parse_byte_range(str(item.get("content_range") or ""))
+            if (not item.get("resumed") and not item.get("via") and parsed and total and parsed[2] == total
+                    and media_stem(str(item.get("url") or "")) == main_stem):
+                main_stream_bytes += int(item.get("size") or 0)
+        with _STREAM_CUTS_LOCK:
+            cuts = list(_STREAM_CUTS)
+        stream_cuts = [{
+            "at": datetime.fromtimestamp(at).astimezone().isoformat(timespec="milliseconds"),
+            # 같은 시각에 수신이 끊긴 다른 캡처 수. 0 이 아니면 이 탭만의 문제가 아니다.
+            "shared_with": len({owner for other, owner in cuts
+                                if owner != id(self) and abs(other - at) <= SHARED_CUT_WINDOW_SECONDS}),
+        } for at in self._stream_cuts[-50:]]
+        hosts = self._frame_hosts()
         payload = {
             "ok": bool(self.files),
             "files": list(self.files),
@@ -1204,6 +1477,24 @@ class PlaybackCapture:
             "covered": progress["covered"],
             "total": progress["total"],
             "complete": bool(assembled),
+            # 완성하지 못했지만 조각은 남아 있다. 같은 폴더로 다시 실행하면 이 조각을 이어 쓴다.
+            "partial": bool(self.files) and not assembled,
+            "contiguous_bytes": gaps[0][0] if gaps else progress["covered"],
+            "gaps": gaps[:20],
+            "resumed_files": self.resumed_files,
+            "frame_fetch_ok": self.frame_fetch_ok,
+            "frame_fetch_bytes": self.frame_fetch_bytes,
+            "metrics": {
+                "covered_ratio": round(progress["covered"] / total, 4) if total else None,
+                "wasted_stream_bytes": max(0, self.stream_bytes - main_stream_bytes),
+                "stream_cuts": stream_cuts,
+                "shared_stream_cuts": sum(1 for cut in stream_cuts if cut["shared_with"]),
+                "events": event_counts,
+            },
+            "service_workers": [
+                {"version_id": version_id, **state} for version_id, state in self._sw_state.items()
+                if not hosts or state.get("host") in hosts
+            ][:20],
             "output": (assembled or {}).get("path") or "",
             "output_content_type": output_content_type,
             "output_extension": Path(urlsplit(output_url).path).suffix.lower(),
@@ -1255,7 +1546,7 @@ class PlaybackCapture:
             self._trace_count += 1
             count = self._trace_count
             self._capture_trace.append(entry)
-            if len(self._capture_trace) > 200:
+            if len(self._capture_trace) > TRACE_LIMIT:
                 self._capture_trace.pop(0)
         if count <= 200 or event.endswith("_error") or event.endswith("_failed"):
             log_event("playback_capture", f"trace_{event}", level="DEBUG",
@@ -1369,6 +1660,74 @@ class PlaybackCapture:
             lambda event, sess=session, key=sid: self._on_cdp_finished(sess, key, event),
         )
         session.on("Network.loadingFailed", lambda event, key=sid: self._on_cdp_failed(key, event))
+        # 서비스워커의 상태 변화만 관찰한다. 워커에 붙지 않고 동작도 바꾸지 않는다.
+        try:
+            session.send("ServiceWorker.enable")
+        except Exception as exc:
+            self._trace("sw_observe_error", session_id=sid, error_type=type(exc).__name__,
+                        error=mask_text(str(exc))[:200])
+        session.on("ServiceWorker.workerVersionUpdated", self._on_sw_versions)
+        session.on("ServiceWorker.workerRegistrationUpdated", self._on_sw_registrations)
+
+    def _frame_hosts(self) -> set[str]:
+        """이 탭에 열려 있는 프레임의 호스트. 다른 사이트의 서비스워커를 기록에서 빼는 데 쓴다."""
+        hosts: set[str] = set()
+        page = self._page
+        if page is None:
+            return hosts
+        try:
+            for frame in list(page.frames):
+                host = urlsplit(str(frame.url or "")).netloc.lower()
+                if host:
+                    hosts.add(host)
+        except Exception:
+            pass
+        return hosts
+
+    def _on_sw_versions(self, event: dict[str, Any]) -> None:
+        """서비스워커가 멈추거나 교체되면 그 워커가 내주던 미디어 응답이 함께 끊긴다. 상태가 바뀔 때만 남긴다."""
+        hosts: set[str] | None = None
+        for version in event.get("versions") or []:
+            version_id = str(version.get("versionId") or "")
+            script = str(version.get("scriptURL") or "")
+            if not version_id:
+                continue
+            parts = urlsplit(script)
+            state = {
+                "host": parts.netloc.lower(),
+                "script": Path(parts.path).name[:80],
+                "running": str(version.get("runningStatus") or ""),
+                "status": str(version.get("status") or ""),
+            }
+            if self._sw_state.get(version_id) == state:
+                continue
+            self._sw_state[version_id] = state
+            if hosts is None:
+                hosts = self._frame_hosts()
+            # 프레임이 열리기 전에는 어느 워커가 이 탭의 것인지 모른다. 상태만 기억하고 기록은 하지 않는다.
+            if state["host"] in hosts and self._sw_traces < SW_TRACE_LIMIT:
+                self._sw_traces += 1
+                self._trace("sw_version", version_id=version_id, script=state["script"],
+                            running=state["running"], status=state["status"])
+
+    def _on_sw_registrations(self, event: dict[str, Any]) -> None:
+        hosts: set[str] | None = None
+        for registration in event.get("registrations") or []:
+            registration_id = str(registration.get("registrationId") or "")
+            deleted = bool(registration.get("isDeleted"))
+            if not registration_id or self._sw_registrations.get(registration_id) == deleted:
+                continue
+            first = registration_id not in self._sw_registrations
+            self._sw_registrations[registration_id] = deleted
+            if first and not deleted:
+                continue
+            if hosts is None:
+                hosts = self._frame_hosts()
+            scope = str(registration.get("scopeURL") or "")
+            if urlsplit(scope).netloc.lower() in hosts and self._sw_traces < SW_TRACE_LIMIT:
+                self._sw_traces += 1
+                self._trace("sw_registration", registration_id=registration_id, deleted=deleted,
+                            scope=mask_url(scope))
 
     def _release_interception(self, session) -> None:
         """이전 page.route 가 Chrome에 남긴 요청 멈춤을 푼다. 캐시와 서비스워커는 건드리지 않는다."""
@@ -1401,6 +1760,7 @@ class PlaybackCapture:
         if (slot["method"] != "OPTIONS" and slot["resource_type"] != "preflight"
                 and looks_like_playback_request(url, slot["resource_type"], headers)):
             slot["request_at"] = time.monotonic()
+            self._media_fragments[url] = slot["fragment"]
             if isinstance(headers, dict) and headers:
                 self._captured_headers[url] = dict(headers)
             self._trace("cdp_request", session_id=sid, request_id=request_id, url=mask_url(url),
@@ -1573,6 +1933,7 @@ class PlaybackCapture:
 
         resp = None
         used_headers: dict[str, str] = {}
+        refusals: list[Any] = []
         for strategy, hdrs in headers_to_try:
             if self.tap_cancel:
                 break
@@ -1585,8 +1946,11 @@ class PlaybackCapture:
                     break
                 opened.close()
             except Exception as exc:
+                refusals.append(getattr(exc, "code", None))
                 self._trace("direct_strategy_error", strategy=strategy, error=str(exc)[:200])
                 continue
+        if resp is None and refusals and all(code in GAP_FILL_REJECTED_STATUS for code in refusals):
+            self._note_direct_rejected(url)
 
         if resp is not None:
             resumes = 0
@@ -1766,6 +2130,8 @@ class PlaybackCapture:
                 detail = f"direct_fetch:{type(exc).__name__}: {mask_text(str(exc))[:200]}"
                 self._trace("fallback_direct_error", url=mask_url(url), error_type=type(exc).__name__,
                             error=mask_text(str(exc))[:300], status=getattr(exc, "code", None))
+        if self._direct_fetch_status in GAP_FILL_REJECTED_STATUS:
+            self._note_direct_rejected(url)
 
         # 파이썬 직접 연결 실패 시 브라우저 evaluate fetch 시도
         if self._page and not self._page.is_closed():
@@ -2029,6 +2395,7 @@ class PlaybackCapture:
             known = parse_byte_range(slot["content_range"])
             if known and known[2]:
                 self.expected_total = max(self.expected_total, known[2])
+                self._media_totals[slot["url"]] = known[2]
             self._trace("cdp_response", session_id=sid, request_id=request_id, url=mask_url(slot["url"]),
                         status=slot["status"], resource_type=slot["resource_type"],
                         content_type=slot["content_type"], content_range=slot["content_range"],
@@ -2103,6 +2470,10 @@ class PlaybackCapture:
 
         is_aborted = bool(event.get("canceled")) or "net::ERR_ABORTED" in str(event.get("errorText") or "")
         if is_aborted and looks_like_playback_request(url, resource_type, {"range": request_range}):
+            began = slot.get("request_at")
+            if (began is not None and time.monotonic() - began >= STREAM_CUT_MIN_SECONDS
+                    and int(slot.get("network_data_bytes") or 0) > 0):
+                self._note_stream_cut(url, request_id)
             parsed = parse_byte_range(content_range)
             if parsed is not None:
                 req_start, req_end, _ = parsed
@@ -2142,6 +2513,17 @@ class PlaybackCapture:
             )
             self._note_skipped(url, status, ctype, 0, "cdp_loading_failed", detail)
         self._cdp_meta.pop(key, None)
+
+    def _note_stream_cut(self, url: str, request_id: str) -> None:
+        """오래 받던 요청이 취소됐다. 다른 캡처도 같은 시각에 끊겼는지 함께 남긴다."""
+        now = time.time()
+        with _STREAM_CUTS_LOCK:
+            _STREAM_CUTS[:] = [cut for cut in _STREAM_CUTS if now - cut[0] <= 6 * 3600][-2000:]
+            peers = len({owner for at, owner in _STREAM_CUTS
+                         if owner != id(self) and abs(now - at) <= SHARED_CUT_WINDOW_SECONDS})
+            _STREAM_CUTS.append((now, id(self)))
+        self._stream_cuts.append(now)
+        self._trace("stream_cut", request_id=request_id, url=mask_url(url), peers=peers)
 
     def _on_cdp_finished(self, session, sid: int, event: dict[str, Any]) -> None:
         self.cdp_finished += 1
@@ -2236,7 +2618,10 @@ class PlaybackCapture:
         if interesting:
             self.media_seen += 1
             try:
-                self._media_frames[url] = request.frame
+                frame = request.frame
+                # 다시 본 주소를 맨 뒤로 옮긴다. 범위를 다시 요청할 때 가장 최근 주소부터 쓴다.
+                self._media_frames.pop(url, None)
+                self._media_frames[url] = frame
             except Exception as exc:
                 self._trace("media_frame_error", url=mask_url(url), error_type=type(exc).__name__,
                             error=mask_text(str(exc))[:300])
@@ -2351,7 +2736,13 @@ class PlaybackCapture:
                           f"Network.getResponseBody {elapsed:.1f}s", level="WARNING",
                           capture_dir=str(self.out_dir), bytes=len(body), expected_bytes=expected_length)
         if not body and not direct_covers and looks_like_playback_request(url, resource_type, {"range": request_range}):
-            body = self._fetch_media_direct(url, content_range or request_range, referer=str(getattr(self._page, "url", "") or ""))
+            if self._direct_refused(url):
+                # 이 서버는 직접 요청을 거절한다. 같은 요청을 조각마다 되풀이하지 않는다.
+                self._trace("fallback_skipped", session_id=item.get("sid"), request_id=request_id,
+                            url=mask_url(url), reason="direct_rejected")
+            else:
+                body = self._fetch_media_direct(url, content_range or request_range,
+                                                referer=str(getattr(self._page, "url", "") or ""))
             if body:
                 source = "fallback"
         self._trace("cdp_body_result", session_id=item.get("sid"), request_id=request_id, url=mask_url(url),
@@ -2450,6 +2841,7 @@ class PlaybackCapture:
         request_range: str,
         body: bytes,
         resource_type: str,
+        via: str = "",
     ) -> None:
         content_range, truncated = clamp_byte_range(content_range, len(body))
         key = f"{url}|{request_range}|{content_range}|{len(body)}"
@@ -2500,6 +2892,8 @@ class PlaybackCapture:
                 "size": len(body),
                 "truncated": truncated,
             }
+            if via:
+                item["via"] = via
             self.files.append(item)
             if content_range:
                 self.last_range_received = content_range

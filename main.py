@@ -435,7 +435,7 @@ def _finish_with_openx_handoff(
             reason = (
                 "403 이후 download 버튼이 없고, 재생으로 받은 본편이 아직 전체가 아닙니다. "
                 f"{playback.get('covered') or 0}/{playback.get('total') or 0} bytes, 조각 {len(files)}개. "
-                "부분 파일은 완료로 기록하지 않습니다. 다시 실행하면 이어서 받지 않고 처음부터 재생합니다."
+                "부분 파일은 완료로 기록하지 않습니다. 받은 조각은 캡처 폴더에 남기며, 다시 실행하면 그 뒤부터 이어 받습니다."
             )
             res.update(status="failed", fatal=True, reason=reason, handoff=True, no_download_button=True, playback=playback)
             log(f"  [403 인수 실패] {item_name}: {reason}")
